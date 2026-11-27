@@ -62,6 +62,15 @@ type MetaIndex struct {
 	nextVersion uint64
 	mounts      map[string]*mountTree
 	exportOrder []string
+	onEvent     func(*cachev1.InvalidationEvent)
+}
+
+// SetEventRecorder registers a callback invoked inside MetaIndex's write lock
+// whenever a mutation produces an InvalidationEvent.
+func (idx *MetaIndex) SetEventRecorder(fn func(*cachev1.InvalidationEvent)) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.onEvent = fn
 }
 
 // NewMetaIndex creates a MetaIndex initialized for the given export names.
@@ -302,6 +311,9 @@ func (idx *MetaIndex) Upsert(mount string, rec MetaRecord, kind cachev1.Invalida
 		Entry:           rec.ToProto(),
 		OriginSessionId: originSessionID,
 	}
+	if idx.onEvent != nil {
+		idx.onEvent(ev)
+	}
 	return entryProto, ev
 }
 
@@ -333,6 +345,9 @@ func (idx *MetaIndex) Remove(mount, relPath string, kind cachev1.InvalidationKin
 		Mount:           mount,
 		Path:            relPath,
 		OriginSessionId: originSessionID,
+	}
+	if idx.onEvent != nil {
+		idx.onEvent(ev)
 	}
 	return ev, true
 }
@@ -452,6 +467,9 @@ func (idx *MetaIndex) Rename(mount, oldPath, newPath string, updatedRoot MetaRec
 		Entry:           updatedRoot.ToProto(),
 		ReplacedTarget:  replaced,
 		OriginSessionId: originSessionID,
+	}
+	if idx.onEvent != nil {
+		idx.onEvent(ev)
 	}
 	return entryProto, ev, true
 }
