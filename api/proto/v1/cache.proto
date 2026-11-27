@@ -1,0 +1,255 @@
+syntax = "proto3";
+
+package fusecache.v1;
+
+option go_package = "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1;cachev1";
+
+// CacheService defines the control and data plane between FUSE sidecar clients
+// and the central PD-backed Cache Server.
+service CacheService {
+  // GetSnapshot streams the authoritative metadata tree for the requested mounts.
+  rpc GetSnapshot(GetSnapshotRequest) returns (stream GetSnapshotChunk);
+
+  // Watch establishes a bidirectional control stream for lease registration,
+  // heartbeats, server-pushed invalidations, and synchronous invalidation ACKs.
+  rpc Watch(stream WatchClientMsg) returns (stream WatchServerMsg);
+
+  // GetFile streams a file's metadata and contents in chunks (up to 1 MiB each).
+  rpc GetFile(GetFileRequest) returns (stream GetFileChunk);
+
+  // PutFile atomically writes a file's contents (up to max_file_size) and waits
+  // for synchronous peer invalidation before returning.
+  rpc PutFile(stream PutFileChunk) returns (PutFileResponse);
+
+  // CreateFile creates an empty regular file (supporting O_CREAT|O_EXCL).
+  rpc CreateFile(CreateFileRequest) returns (MutationResponse);
+
+  // Unlink removes a regular file or symlink.
+  rpc Unlink(UnlinkRequest) returns (MutationResponse);
+
+  // Mkdir creates a directory.
+  rpc Mkdir(MkdirRequest) returns (MutationResponse);
+
+  // Rmdir removes an empty directory.
+  rpc Rmdir(RmdirRequest) returns (MutationResponse);
+
+  // Rename atomically renames a file or directory within the same mount.
+  rpc Rename(RenameRequest) returns (MutationResponse);
+
+  // Truncate resizes an existing regular file.
+  rpc Truncate(TruncateRequest) returns (MutationResponse);
+
+  // SetAttr persists mode bits and/or mtime changes.
+  rpc SetAttr(SetAttrRequest) returns (MutationResponse);
+
+  // Symlink creates a symbolic link.
+  rpc Symlink(SymlinkRequest) returns (MutationResponse);
+}
+
+// MetaEntry represents authoritative POSIX metadata for a single filesystem entry.
+message MetaEntry {
+  string mount = 1;
+  // Normalized relative POSIX path within the mount ("" for mount root).
+  string path = 2;
+  uint64 ino = 3;
+  uint64 size = 4;
+  // Full POSIX mode (type bits + permission bits, e.g., 0100644 or 0040755).
+  uint32 mode = 5;
+  int64 mtime_ns = 6;
+  bool is_dir = 7;
+  bool is_symlink = 8;
+  string symlink_target = 9;
+  uint64 version = 10;
+}
+
+message GetSnapshotRequest {
+  // Export/mount names to snapshot. Empty requests all configured exports.
+  repeated string mounts = 1;
+}
+
+message GetSnapshotChunk {
+  string server_instance_id = 1;
+  uint64 current_seq = 2;
+  repeated MetaEntry entries = 3;
+}
+
+enum InvalidationKind {
+  INVALIDATION_KIND_UNSPECIFIED = 0;
+  INVALIDATION_KIND_PUT = 1;
+  INVALIDATION_KIND_CREATE = 2;
+  INVALIDATION_KIND_UNLINK = 3;
+  INVALIDATION_KIND_MKDIR = 4;
+  INVALIDATION_KIND_RMDIR = 5;
+  INVALIDATION_KIND_RENAME_FILE = 6;
+  INVALIDATION_KIND_RENAME_DIR = 7;
+  INVALIDATION_KIND_SETATTR = 8;
+  INVALIDATION_KIND_TRUNCATE = 9;
+  INVALIDATION_KIND_SYMLINK = 10;
+}
+
+message InvalidationEvent {
+  uint64 seq = 1;
+  InvalidationKind kind = 2;
+  string mount = 3;
+  // Affected path (or source path for RENAME_FILE / RENAME_DIR).
+  string path = 4;
+  // Destination path for RENAME_FILE / RENAME_DIR.
+  string new_path = 5;
+  // Updated metadata (unset for UNLINK / RMDIR).
+  MetaEntry entry = 6;
+  // True when a rename replaced an existing entry at new_path.
+  bool replaced_target = 7;
+  // Session ID of the client that initiated the mutation.
+  string origin_session_id = 8;
+}
+
+message WatchClientMsg {
+  oneof payload {
+    RegisterRequest register = 1;
+    HeartbeatRequest heartbeat = 2;
+    InvalidationAck ack = 3;
+  }
+}
+
+message RegisterRequest {
+  string client_id = 1;
+  repeated string mounts = 2;
+  // Set on reconnect to attempt incremental replay from the server ring buffer.
+  string prev_server_instance_id = 3;
+  uint64 last_seq = 4;
+}
+
+message HeartbeatRequest {
+  string session_id = 1;
+  int64 timestamp_ns = 2;
+}
+
+message InvalidationAck {
+  string session_id = 1;
+  uint64 seq = 2;
+}
+
+message WatchServerMsg {
+  oneof payload {
+    RegisteredResponse registered = 1;
+    InvalidationEvent event = 2;
+    FullResyncRequired full_resync = 3;
+    HeartbeatAck heartbeat_ack = 4;
+  }
+}
+
+message RegisteredResponse {
+  string session_id = 1;
+  string server_instance_id = 2;
+  uint64 current_seq = 3;
+  // Number of historical events being replayed immediately after registration.
+  uint64 replay_count = 4;
+}
+
+message FullResyncRequired {
+  string server_instance_id = 1;
+  uint64 current_seq = 2;
+  string reason = 3;
+}
+
+message HeartbeatAck {
+  int64 timestamp_ns = 1;
+  uint64 current_seq = 2;
+}
+
+message GetFileRequest {
+  string mount = 1;
+  string path = 2;
+}
+
+message GetFileChunk {
+  // Populated on the first chunk of the stream.
+  MetaEntry entry = 1;
+  bytes data = 2;
+}
+
+message PutFileHeader {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+  uint32 mode = 4;
+  int64 mtime_ns = 5;
+  bool set_mtime = 6;
+  bool exclusive = 7;
+  uint64 expected_size = 8;
+}
+
+message PutFileChunk {
+  oneof payload {
+    PutFileHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message PutFileResponse {
+  MetaEntry entry = 1;
+  uint64 seq = 2;
+}
+
+message CreateFileRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+  uint32 mode = 4;
+  bool exclusive = 5;
+}
+
+message UnlinkRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+}
+
+message MkdirRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+  uint32 mode = 4;
+}
+
+message RmdirRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+}
+
+message RenameRequest {
+  string session_id = 1;
+  string mount = 2;
+  string old_path = 3;
+  string new_path = 4;
+}
+
+message TruncateRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+  uint64 size = 4;
+}
+
+message SetAttrRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+  bool set_mode = 4;
+  uint32 mode = 5;
+  bool set_mtime = 6;
+  int64 mtime_ns = 7;
+}
+
+message SymlinkRequest {
+  string session_id = 1;
+  string mount = 2;
+  string path = 3;
+  string target = 4;
+}
+
+message MutationResponse {
+  MetaEntry entry = 1;
+  uint64 seq = 2;
+}

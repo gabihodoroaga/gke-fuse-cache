@@ -1,0 +1,22 @@
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+    - unconvert
+  settings:
+    errcheck:
+      check-type-assertions: true
+  exclusions:
+    paths:
+      - api/proto/v1/.*\.pb\.go$
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
