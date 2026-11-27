@@ -2,7 +2,7 @@ MODULE := github.com/gabihodoroaga/gke-fuse-cache
 BIN_DIR := bin
 PROTO_DIR := api/proto/v1
 
-.PHONY: all proto build test test-unit test-race vet lint clean
+.PHONY: all proto build test test-unit test-race test-fuse-docker vet lint clean
 
 all: build
 
@@ -24,6 +24,10 @@ test-unit:
 
 test-race:
 	go test -race -count=1 ./...
+
+test-fuse-docker:
+	docker run --rm --privileged -v "$(PWD):/src" -w /src golang:1.26-bookworm \
+		bash -c "apt-get update && apt-get install -y --no-install-recommends fuse3 && sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf && go test -race -v -count=1 ./test/fuse_e2e/..."
 
 vet:
 	go vet ./...
