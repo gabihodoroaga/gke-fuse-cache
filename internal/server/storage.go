@@ -467,6 +467,7 @@ func (s *Storage) GetFile(ctx context.Context, mount, relPath string, chunkSize 
 
 	rec := fileInfoToMetaRecord(mount, norm, finfo, "")
 	if hasIdx {
+		rec.Ino = idxEntry.Ino
 		rec.Version = idxEntry.Version
 	}
 	entryProto := rec.ToProto()

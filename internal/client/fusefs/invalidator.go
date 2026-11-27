@@ -143,6 +143,37 @@ func splitRel(rel string) (parent, base string) {
 	return rel[:idx], rel[idx+1:]
 }
 
+func (m *MountFS) invalidatePath(relPath string, isDelete bool) {
+	parPath, base := splitRel(relPath)
+	if base == "" {
+		return
+	}
+	par := m.findInode(parPath)
+	if par == nil {
+		return
+	}
+	ch := par.GetChild(base)
+	if ch == nil {
+		return
+	}
+	if !ch.IsDir() {
+		_ = ch.NotifyContent(0, -1)
+	}
+	if !m.isDirLocked(parPath) {
+		if isDelete {
+			_ = par.NotifyDelete(base, ch)
+		}
+		_ = par.NotifyEntry(base)
+	} else {
+		go func(p, c *fs.Inode, name string, del bool) {
+			if del {
+				_ = p.NotifyDelete(name, c)
+			}
+			_ = p.NotifyEntry(name)
+		}(par, ch, base, isDelete)
+	}
+}
+
 func (m *MountFS) applyKernelInvalidation(notice client.InvalidationNotice) {
 	ev := notice.Event
 	if ev == nil {
@@ -151,38 +182,45 @@ func (m *MountFS) applyKernelInvalidation(notice client.InvalidationNotice) {
 
 	switch ev.Kind {
 	case cachev1.InvalidationKind_INVALIDATION_KIND_PUT,
-		cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
 		cachev1.InvalidationKind_INVALIDATION_KIND_TRUNCATE,
 		cachev1.InvalidationKind_INVALIDATION_KIND_SETATTR,
+		cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
 		cachev1.InvalidationKind_INVALIDATION_KIND_SYMLINK,
 		cachev1.InvalidationKind_INVALIDATION_KIND_MKDIR:
-		if ch := m.findInode(ev.Path); ch != nil {
-			_ = ch.NotifyContent(0, -1)
-		}
-		parPath, base := splitRel(ev.Path)
-		if par := m.findInode(parPath); par != nil && base != "" {
-			_ = par.NotifyEntry(base)
-		}
+		m.invalidatePath(ev.Path, false)
 
 	case cachev1.InvalidationKind_INVALIDATION_KIND_UNLINK,
 		cachev1.InvalidationKind_INVALIDATION_KIND_RMDIR:
-		parPath, base := splitRel(ev.Path)
-		if par := m.findInode(parPath); par != nil && base != "" {
-			if ch := par.GetChild(base); ch != nil {
-				_ = par.NotifyDelete(base, ch)
-			}
-			_ = par.NotifyEntry(base)
-		}
+		m.invalidatePath(ev.Path, true)
 
 	case cachev1.InvalidationKind_INVALIDATION_KIND_RENAME_FILE,
 		cachev1.InvalidationKind_INVALIDATION_KIND_RENAME_DIR:
 		for _, p := range notice.AffectedPaths {
-			if ch := m.findInode(p); ch != nil {
-				_ = ch.NotifyContent(0, -1)
-			}
 			parPath, base := splitRel(p)
-			if par := m.findInode(parPath); par != nil && base != "" {
-				_ = par.NotifyEntry(base)
+			if base == "" {
+				continue
+			}
+			if par := m.findInode(parPath); par != nil {
+				if ch := par.GetChild(base); ch != nil && !ch.IsDir() {
+					_ = ch.NotifyContent(0, -1)
+				}
+			}
+		}
+		for _, p := range notice.AffectedPaths {
+			parPath, base := splitRel(p)
+			if base == "" {
+				continue
+			}
+			if par := m.findInode(parPath); par != nil {
+				if par.GetChild(base) != nil {
+					if !m.isDirLocked(parPath) {
+						_ = par.NotifyEntry(base)
+					} else {
+						go func(parent *fs.Inode, name string) {
+							_ = parent.NotifyEntry(name)
+						}(par, base)
+					}
+				}
 			}
 		}
 	}

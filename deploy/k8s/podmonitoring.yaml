@@ -1,0 +1,31 @@
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: cache-server-monitoring
+  namespace: prestashop
+  labels:
+    app.kubernetes.io/part-of: gke-fuse-cache
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cache-server
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: prestashop-fuse-monitoring
+  namespace: prestashop
+  labels:
+    app.kubernetes.io/part-of: gke-fuse-cache
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prestashop
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s

@@ -1,0 +1,24 @@
+{
+  "displayName": "FUSE Cache - Sidecar Disconnected From Cache Server",
+  "combiner": "OR",
+  "enabled": true,
+  "documentation": {
+    "content": "A fuse-client sidecar has been in a non-CONNECTED state (DISCONNECTED/RESYNCING/INIT_SYNC) for over 30s. Cached reads continue from RAM, but cache misses and writes are failing fast.",
+    "mimeType": "text/markdown"
+  },
+  "conditions": [
+    {
+      "displayName": "Sidecar connection_state != 1",
+      "conditionPrometheusQueryLanguage": {
+        "query": "fusecache_client_connection_state{namespace=\"prestashop\"} != 1",
+        "duration": "30s",
+        "evaluationInterval": "30s",
+        "alertRule": "FuseCacheSidecarDisconnected",
+        "labels": {
+          "severity": "critical",
+          "component": "fuse-client"
+        }
+      }
+    }
+  ]
+}

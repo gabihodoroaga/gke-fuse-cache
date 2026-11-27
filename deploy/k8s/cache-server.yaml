@@ -27,10 +27,6 @@ metadata:
   labels:
     app.kubernetes.io/name: cache-server
     app.kubernetes.io/part-of: gke-fuse-cache
-  annotations:
-    prometheus.io/scrape: "true"
-    prometheus.io/port: "9090"
-    prometheus.io/path: "/metrics"
 spec:
   type: ClusterIP
   selector:
@@ -64,10 +60,6 @@ spec:
       labels:
         app.kubernetes.io/name: cache-server
         app.kubernetes.io/part-of: gke-fuse-cache
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9090"
-        prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 30
       securityContext:

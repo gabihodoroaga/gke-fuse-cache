@@ -126,9 +126,25 @@ func TestManifestsAndKustomize(t *testing.T) {
 		t.Fatal("main container fuse-mounts missing mountPropagation: HostToContainer")
 	}
 
-	// 4. Validate NetworkPolicy restricts port 50051 to prestashop pods.
+	// 4. Validate NetworkPolicy restricts port 50051 to prestashop pods and 9090 to gmp-system.
 	npDocs := decodeAllYAML(t, "networkpolicy.yaml")
 	if len(npDocs) != 1 || npDocs[0]["kind"] != "NetworkPolicy" {
 		t.Fatalf("expected 1 NetworkPolicy doc, got %v", npDocs)
+	}
+	ingress := npDocs[0]["spec"].(map[string]any)["ingress"].([]any)
+	gmpRule := ingress[1].(map[string]any)["from"].([]any)[0].(map[string]any)["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if gmpRule["kubernetes.io/metadata.name"] != "gmp-system" {
+		t.Fatalf("expected gmp-system namespaceSelector in NetworkPolicy, got %v", gmpRule)
+	}
+
+	// 5. Validate GMP PodMonitoring CRDs.
+	pmDocs := decodeAllYAML(t, "podmonitoring.yaml")
+	if len(pmDocs) != 2 {
+		t.Fatalf("podmonitoring.yaml docs = %d, want 2", len(pmDocs))
+	}
+	for _, doc := range pmDocs {
+		if doc["apiVersion"] != "monitoring.googleapis.com/v1" || doc["kind"] != "PodMonitoring" {
+			t.Fatalf("unexpected PodMonitoring header: %v", doc)
+		}
 	}
 }

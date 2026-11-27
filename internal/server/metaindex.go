@@ -4,11 +4,32 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+var globalInoSeed atomic.Uint64
+
+func nextInoBase() uint64 {
+	now := uint64(time.Now().UnixNano()) & ((uint64(1) << 62) - 1)
+	if now < 2 {
+		now = 2
+	}
+	for {
+		cur := globalInoSeed.Load()
+		next := now
+		if cur+(1<<20) > next {
+			next = cur + (1 << 20)
+		}
+		if globalInoSeed.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
+}
 
 // MetaRecord is an immutable-by-value internal representation of a POSIX entry.
 // Storing value structs avoids sharing mutable protobuf message pointers across
@@ -60,6 +81,7 @@ type MetaIndex struct {
 	mu          sync.RWMutex
 	seq         uint64
 	nextVersion uint64
+	nextIno     uint64
 	mounts      map[string]*mountTree
 	exportOrder []string
 	onEvent     func(*cachev1.InvalidationEvent)
@@ -85,9 +107,18 @@ func NewMetaIndex(exports []string) *MetaIndex {
 	}
 
 	return &MetaIndex{
+		nextIno:     nextInoBase(),
 		mounts:      mounts,
 		exportOrder: order,
 	}
+}
+
+func (idx *MetaIndex) allocInoLocked() uint64 {
+	idx.nextIno++
+	if idx.nextIno <= 1 || idx.nextIno == ^uint64(0) {
+		idx.nextIno = 2
+	}
+	return idx.nextIno
 }
 
 func splitRelPath(rel string) (parent, base string) {
@@ -146,6 +177,11 @@ func (idx *MetaIndex) LoadMount(mount string, records []MetaRecord) {
 
 	for _, rec := range records {
 		rec.Mount = mount
+		if rec.Path == "" {
+			rec.Ino = 1
+		} else {
+			rec.Ino = idx.allocInoLocked()
+		}
 		if rec.Version == 0 {
 			idx.nextVersion++
 			rec.Version = idx.nextVersion
@@ -290,6 +326,13 @@ func (idx *MetaIndex) Upsert(mount string, rec MetaRecord, kind cachev1.Invalida
 	idx.nextVersion++
 	rec.Mount = mount
 	rec.Version = idx.nextVersion
+	if rec.Path == "" {
+		rec.Ino = 1
+	} else if existing, exists := tree.entries[rec.Path]; exists && existing.IsDir == rec.IsDir && existing.IsSymlink == rec.IsSymlink && existing.Ino > 1 {
+		rec.Ino = existing.Ino
+	} else {
+		rec.Ino = idx.allocInoLocked()
+	}
 
 	tree.entries[rec.Path] = rec
 	if rec.Path != "" {
@@ -362,7 +405,8 @@ func (idx *MetaIndex) Rename(mount, oldPath, newPath string, updatedRoot MetaRec
 	if !ok {
 		return nil, nil, false
 	}
-	if _, exists := tree.entries[oldPath]; !exists {
+	oldRec, exists := tree.entries[oldPath]
+	if !exists {
 		return nil, nil, false
 	}
 
@@ -388,6 +432,13 @@ func (idx *MetaIndex) Rename(mount, oldPath, newPath string, updatedRoot MetaRec
 	updatedRoot.Mount = mount
 	updatedRoot.Path = newPath
 	updatedRoot.Version = idx.nextVersion
+	if newPath == "" {
+		updatedRoot.Ino = 1
+	} else if oldRec.Ino > 1 {
+		updatedRoot.Ino = oldRec.Ino
+	} else {
+		updatedRoot.Ino = idx.allocInoLocked()
+	}
 
 	var kind cachev1.InvalidationKind
 	if !updatedRoot.IsDir {

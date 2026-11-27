@@ -2,7 +2,7 @@ MODULE := github.com/gabihodoroaga/gke-fuse-cache
 BIN_DIR := bin
 PROTO_DIR := api/proto/v1
 
-.PHONY: all proto build test test-unit test-race test-fuse-docker docker-build test-container-e2e vet lint clean
+.PHONY: all proto build test test-unit test-race test-fuse-docker docker-build test-container-e2e test-chaos-docker vet lint clean
 
 all: build
 
@@ -16,6 +16,7 @@ build:
 	@mkdir -p $(BIN_DIR)
 	go build -o $(BIN_DIR)/cache-server ./cmd/cache-server
 	go build -o $(BIN_DIR)/fuse-client ./cmd/fuse-client
+	go build -o $(BIN_DIR)/loadgen ./cmd/loadgen
 
 test: test-race
 
@@ -35,6 +36,11 @@ docker-build:
 
 test-container-e2e: docker-build
 	bash test/container_e2e/run_e2e.sh
+
+test-chaos-docker: docker-build
+	@mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o $(BIN_DIR)/loadgen-linux ./cmd/loadgen
+	bash test/chaos_e2e/run_chaos.sh
 
 vet:
 	go vet ./...

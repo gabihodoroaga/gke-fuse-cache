@@ -1,0 +1,24 @@
+{
+  "displayName": "FUSE Cache - Low Sidecar Cache Hit Ratio (<85%)",
+  "combiner": "OR",
+  "enabled": true,
+  "documentation": {
+    "content": "Sidecar LRU cache hit ratio in namespace prestashop dropped below 85% over 10m. Consider increasing `cache_size` and pod memory limits if the hot working set grew.",
+    "mimeType": "text/markdown"
+  },
+  "conditions": [
+    {
+      "displayName": "Cache hit ratio < 0.85",
+      "conditionPrometheusQueryLanguage": {
+        "query": "(sum by (pod) (rate(fusecache_client_cache_hits_total{namespace=\"prestashop\"}[10m])) / clamp_min(sum by (pod) (rate(fusecache_client_cache_hits_total{namespace=\"prestashop\"}[10m])) + sum by (pod) (rate(fusecache_client_cache_misses_total{namespace=\"prestashop\"}[10m])), 1e-9)) < 0.85 and (sum by (pod) (rate(fusecache_client_cache_hits_total{namespace=\"prestashop\"}[10m])) + sum by (pod) (rate(fusecache_client_cache_misses_total{namespace=\"prestashop\"}[10m]))) > 1",
+        "duration": "600s",
+        "evaluationInterval": "60s",
+        "alertRule": "FuseCacheLowHitRatio",
+        "labels": {
+          "severity": "warning",
+          "component": "fuse-client"
+        }
+      }
+    }
+  ]
+}

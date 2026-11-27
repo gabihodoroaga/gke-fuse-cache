@@ -1,0 +1,24 @@
+{
+  "displayName": "FUSE Cache - High Invalidation Barrier Latency (p99 > 200ms)",
+  "combiner": "OR",
+  "enabled": true,
+  "documentation": {
+    "content": "Synchronous invalidation barrier p99 latency on cache-server exceeded 200ms for 5m. Inspect slow or overloaded fuse-client pods.",
+    "mimeType": "text/markdown"
+  },
+  "conditions": [
+    {
+      "displayName": "Invalidation barrier p99 > 200ms",
+      "conditionPrometheusQueryLanguage": {
+        "query": "histogram_quantile(0.99, sum by (le) (rate(fusecache_server_invalidation_barrier_duration_seconds_bucket{namespace=\"prestashop\"}[5m]))) > 0.2",
+        "duration": "300s",
+        "evaluationInterval": "30s",
+        "alertRule": "FuseCacheHighBarrierLatency",
+        "labels": {
+          "severity": "warning",
+          "component": "cache-server"
+        }
+      }
+    }
+  ]
+}

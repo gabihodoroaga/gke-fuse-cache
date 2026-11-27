@@ -46,10 +46,6 @@ spec:
       labels:
         app.kubernetes.io/name: prestashop
         app.kubernetes.io/part-of: gke-fuse-cache
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
-        prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 45
       initContainers:

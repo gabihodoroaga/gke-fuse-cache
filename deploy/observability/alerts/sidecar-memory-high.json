@@ -1,0 +1,24 @@
+{
+  "displayName": "FUSE Cache - Sidecar Memory Utilization High (>85%)",
+  "combiner": "OR",
+  "enabled": true,
+  "documentation": {
+    "content": "The fuse-client container memory utilization exceeded 85% of its Kubernetes memory limit for 5m. Verify GOMEMLIMIT and container memory limits.",
+    "mimeType": "text/markdown"
+  },
+  "conditions": [
+    {
+      "displayName": "fuse-client memory utilization > 85%",
+      "conditionPrometheusQueryLanguage": {
+        "query": "kubernetes_io:container_memory_limit_utilization{namespace_name=\"prestashop\",container_name=\"fuse-client\"} > 0.85",
+        "duration": "300s",
+        "evaluationInterval": "60s",
+        "alertRule": "FuseCacheSidecarMemoryHigh",
+        "labels": {
+          "severity": "warning",
+          "component": "fuse-client"
+        }
+      }
+    }
+  ]
+}

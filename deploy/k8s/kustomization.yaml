@@ -6,3 +6,4 @@ resources:
   - cache-server.yaml
   - prestashop-deployment.yaml
   - networkpolicy.yaml
+  - podmonitoring.yaml

@@ -379,7 +379,7 @@ Each phase is self-contained and **must pass its validation test suite** before 
 
 **Deliverables**:
 1. Load generator / benchmark script simulating PrestaShop I/O mix (98% small-file reads + heavy `stat()` storms, 2% atomic writes/renames + periodic Symfony cache directory swap).
-2. Grafana dashboard JSON & Prometheus alert rules (cache hit ratio `< 85%`, invalidation barrier p99 `> 200ms`, lease evictions `> 0`, disconnected duration `> 5s`, sidecar RSS `> 85%` limit).
+2. Google Cloud Monitoring dashboard JSON & PromQL alert policy JSONs (`gcloud monitoring dashboards create` / `gcloud alpha monitoring policies create`, scraped via GKE Managed Service for Prometheus `PodMonitoring`: cache hit ratio `< 85%`, invalidation barrier p99 `> 200ms`, lease evictions `> 0`, sidecar disconnected, sidecar memory utilization `> 85%` limit).
 3. Cutover runbook: migrating existing PD/NFS data to Cache Server PVC, verifying permissions (`33:33`), rolling out PrestaShop pods, and rollback steps.
 
 **Phase 6 Validation Tests (Staging GKE Cluster)**:

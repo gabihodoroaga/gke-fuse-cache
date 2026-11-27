@@ -4,6 +4,8 @@ import (
 	"context"
 	"path"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
@@ -15,7 +17,19 @@ import (
 // fuseNode implements hanwen/go-fuse/v2/fs node interfaces backed by client.Client.
 type fuseNode struct {
 	fs.Inode
-	mount *MountFS
+	mount        *MountFS
+	pathMu       sync.RWMutex
+	fallbackPath string
+	ver          atomic.Uint64
+}
+
+func newFuseNode(m *MountFS, rel string, ver uint64) *fuseNode {
+	fn := &fuseNode{
+		mount:        m,
+		fallbackPath: rel,
+	}
+	fn.ver.Store(ver)
+	return fn
 }
 
 var (
@@ -34,15 +48,24 @@ var (
 	_ fs.NodeStatfser   = (*fuseNode)(nil)
 )
 
-func (n *fuseNode) relPath() string {
+func (n *fuseNode) relPath() (string, bool) {
 	if n.mount != nil && n == n.mount.root {
-		return ""
+		return "", false
 	}
 	p := n.Path(n.Root())
 	if p == "." {
-		return ""
+		return "", false
 	}
-	return p
+	if strings.Contains(p, ".go-fuse.") {
+		n.pathMu.RLock()
+		fb := n.fallbackPath
+		n.pathMu.RUnlock()
+		return fb, true
+	}
+	n.pathMu.Lock()
+	n.fallbackPath = p
+	n.pathMu.Unlock()
+	return p, false
 }
 
 func joinRel(parent, name string) string {
@@ -121,7 +144,11 @@ func (m *MountFS) applyAttrTimeout(out *fuse.AttrOut) {
 }
 
 func (n *fuseNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	childRel := joinRel(n.relPath(), name)
+	parentRel, orphaned := n.relPath()
+	if orphaned {
+		return nil, syscall.ENOENT
+	}
+	childRel := joinRel(parentRel, name)
 	entry, err := n.mount.client.Lookup(n.mount.export, childRel)
 	if err != nil {
 		return nil, client.ToErrno(err)
@@ -129,10 +156,15 @@ func (n *fuseNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	n.mount.fillAttr(entry, &out.Attr)
 	n.mount.applyEntryTimeouts(out)
 
-	child := n.NewInode(ctx, &fuseNode{mount: n.mount}, fs.StableAttr{
+	child := n.NewInode(ctx, newFuseNode(n.mount, childRel, entry.Version), fs.StableAttr{
 		Mode: stableMode(entry),
 		Ino:  entry.Ino,
 	})
+	if fn, ok := child.Operations().(*fuseNode); ok {
+		fn.pathMu.Lock()
+		fn.fallbackPath = childRel
+		fn.pathMu.Unlock()
+	}
 	return child, 0
 }
 
@@ -140,7 +172,11 @@ func (n *fuseNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.Attr
 	if fg, ok := fh.(fs.FileGetattrer); ok {
 		return fg.Getattr(ctx, out)
 	}
-	entry, err := n.mount.client.Lookup(n.mount.export, n.relPath())
+	rel, orphaned := n.relPath()
+	if orphaned && rel == "" {
+		return syscall.ENOENT
+	}
+	entry, err := n.mount.client.Lookup(n.mount.export, rel)
 	if err != nil {
 		return client.ToErrno(err)
 	}
@@ -150,7 +186,11 @@ func (n *fuseNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.Attr
 }
 
 func (n *fuseNode) Readdir(_ context.Context) (fs.DirStream, syscall.Errno) {
-	entries, err := n.mount.client.Readdir(n.mount.export, n.relPath())
+	rel, orphaned := n.relPath()
+	if orphaned {
+		return nil, syscall.ENOENT
+	}
+	entries, err := n.mount.client.Readdir(n.mount.export, rel)
 	if err != nil {
 		return nil, client.ToErrno(err)
 	}
@@ -166,7 +206,10 @@ func (n *fuseNode) Readdir(_ context.Context) (fs.DirStream, syscall.Errno) {
 }
 
 func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	rel := n.relPath()
+	rel, orphaned := n.relPath()
+	if orphaned && rel == "" {
+		return nil, 0, syscall.ENOENT
+	}
 	acc := flags & uint32(syscall.O_ACCMODE)
 	trunc := (flags & uint32(syscall.O_TRUNC)) != 0
 
@@ -175,9 +218,13 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 		if err != nil {
 			return nil, 0, client.ToErrno(err)
 		}
+		prevVer := n.ver.Load()
 		fuseFlags := uint32(fuse.FOPEN_KEEP_CACHE)
-		if n.mount.cfg.DirectIO {
+		if n.mount.cfg.DirectIO || orphaned || entry.Ino != n.StableAttr().Ino || prevVer != entry.Version {
 			fuseFlags = fuse.FOPEN_DIRECT_IO
+			if !orphaned && entry.Ino == n.StableAttr().Ino {
+				n.ver.Store(entry.Version)
+			}
 		}
 		return &readFileHandle{
 			mount: n.mount,
@@ -186,6 +233,9 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 		}, fuseFlags, 0
 	}
 
+	if orphaned {
+		return nil, 0, syscall.ENOENT
+	}
 	if n.mount.client.State() != client.StateConnected {
 		return nil, 0, syscall.EIO
 	}
@@ -219,7 +269,14 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 }
 
 func (n *fuseNode) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
-	childRel := joinRel(n.relPath(), name)
+	parentRel, orphaned := n.relPath()
+	if orphaned {
+		return nil, nil, 0, syscall.ENOENT
+	}
+	n.mount.lockDir(parentRel)
+	defer n.mount.unlockDir(parentRel)
+
+	childRel := joinRel(parentRel, name)
 	excl := (flags & uint32(syscall.O_EXCL)) != 0
 
 	entry, err := n.mount.client.CreateFile(ctx, n.mount.export, childRel, mode, excl)
@@ -230,17 +287,29 @@ func (n *fuseNode) Create(ctx context.Context, name string, flags uint32, mode u
 	n.mount.fillAttr(entry, &out.Attr)
 	n.mount.applyEntryTimeouts(out)
 
-	inode := n.NewInode(ctx, &fuseNode{mount: n.mount}, fs.StableAttr{
+	inode := n.NewInode(ctx, newFuseNode(n.mount, childRel, entry.Version), fs.StableAttr{
 		Mode: syscall.S_IFREG,
 		Ino:  entry.Ino,
 	})
+	if fn, ok := inode.Operations().(*fuseNode); ok {
+		fn.pathMu.Lock()
+		fn.fallbackPath = childRel
+		fn.pathMu.Unlock()
+	}
 	wfh := newWriteFileHandle(n.mount, childRel, entry, mode&0o7777, flags, nil, false)
 	n.mount.registerWriteHandle(wfh)
 	return inode, wfh, fuse.FOPEN_DIRECT_IO, 0
 }
 
 func (n *fuseNode) Unlink(ctx context.Context, name string) syscall.Errno {
-	childRel := joinRel(n.relPath(), name)
+	parentRel, orphaned := n.relPath()
+	if orphaned {
+		return syscall.ENOENT
+	}
+	n.mount.lockDir(parentRel)
+	defer n.mount.unlockDir(parentRel)
+
+	childRel := joinRel(parentRel, name)
 	if err := n.mount.client.Unlink(ctx, n.mount.export, childRel); err != nil {
 		return client.ToErrno(err)
 	}
@@ -248,7 +317,14 @@ func (n *fuseNode) Unlink(ctx context.Context, name string) syscall.Errno {
 }
 
 func (n *fuseNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	childRel := joinRel(n.relPath(), name)
+	parentRel, orphaned := n.relPath()
+	if orphaned {
+		return nil, syscall.ENOENT
+	}
+	n.mount.lockDir(parentRel)
+	defer n.mount.unlockDir(parentRel)
+
+	childRel := joinRel(parentRel, name)
 	entry, err := n.mount.client.Mkdir(ctx, n.mount.export, childRel, mode)
 	if err != nil {
 		return nil, client.ToErrno(err)
@@ -256,15 +332,27 @@ func (n *fuseNode) Mkdir(ctx context.Context, name string, mode uint32, out *fus
 	n.mount.fillAttr(entry, &out.Attr)
 	n.mount.applyEntryTimeouts(out)
 
-	child := n.NewInode(ctx, &fuseNode{mount: n.mount}, fs.StableAttr{
+	child := n.NewInode(ctx, newFuseNode(n.mount, childRel, entry.Version), fs.StableAttr{
 		Mode: syscall.S_IFDIR,
 		Ino:  entry.Ino,
 	})
+	if fn, ok := child.Operations().(*fuseNode); ok {
+		fn.pathMu.Lock()
+		fn.fallbackPath = childRel
+		fn.pathMu.Unlock()
+	}
 	return child, 0
 }
 
 func (n *fuseNode) Rmdir(ctx context.Context, name string) syscall.Errno {
-	childRel := joinRel(n.relPath(), name)
+	parentRel, orphaned := n.relPath()
+	if orphaned {
+		return syscall.ENOENT
+	}
+	n.mount.lockDir(parentRel)
+	defer n.mount.unlockDir(parentRel)
+
+	childRel := joinRel(parentRel, name)
 	if err := n.mount.client.Rmdir(ctx, n.mount.export, childRel); err != nil {
 		return client.ToErrno(err)
 	}
@@ -280,8 +368,21 @@ func (n *fuseNode) Rename(ctx context.Context, name string, newParent fs.InodeEm
 		return syscall.EXDEV
 	}
 
-	oldRel := joinRel(n.relPath(), name)
-	newRel := joinRel(destParent.relPath(), newName)
+	oldParentRel, oldOrphaned := n.relPath()
+	newParentRel, newOrphaned := destParent.relPath()
+	if oldOrphaned || newOrphaned {
+		return syscall.ENOENT
+	}
+
+	n.mount.lockDir(oldParentRel)
+	defer n.mount.unlockDir(oldParentRel)
+	if newParentRel != oldParentRel {
+		n.mount.lockDir(newParentRel)
+		defer n.mount.unlockDir(newParentRel)
+	}
+
+	oldRel := joinRel(oldParentRel, name)
+	newRel := joinRel(newParentRel, newName)
 
 	// Flush any open dirty handles under oldRel before renaming on server.
 	if err := n.mount.flushHandlesForPath(ctx, oldRel); err != 0 {
@@ -297,7 +398,10 @@ func (n *fuseNode) Rename(ctx context.Context, name string, newParent fs.InodeEm
 }
 
 func (n *fuseNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
-	rel := n.relPath()
+	rel, orphaned := n.relPath()
+	if orphaned && rel == "" {
+		return syscall.ENOENT
+	}
 
 	// UID/GID changes (chown/chgrp) are intentionally treated as silent no-ops;
 	// fixed configured UID/GID (e.g. 33:33) is always reported.
@@ -353,7 +457,14 @@ func (n *fuseNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAt
 }
 
 func (n *fuseNode) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	childRel := joinRel(n.relPath(), name)
+	parentRel, orphaned := n.relPath()
+	if orphaned {
+		return nil, syscall.ENOENT
+	}
+	n.mount.lockDir(parentRel)
+	defer n.mount.unlockDir(parentRel)
+
+	childRel := joinRel(parentRel, name)
 	entry, err := n.mount.client.Symlink(ctx, n.mount.export, childRel, target)
 	if err != nil {
 		return nil, client.ToErrno(err)
@@ -361,15 +472,24 @@ func (n *fuseNode) Symlink(ctx context.Context, target, name string, out *fuse.E
 	n.mount.fillAttr(entry, &out.Attr)
 	n.mount.applyEntryTimeouts(out)
 
-	child := n.NewInode(ctx, &fuseNode{mount: n.mount}, fs.StableAttr{
+	child := n.NewInode(ctx, newFuseNode(n.mount, childRel, entry.Version), fs.StableAttr{
 		Mode: syscall.S_IFLNK,
 		Ino:  entry.Ino,
 	})
+	if fn, ok := child.Operations().(*fuseNode); ok {
+		fn.pathMu.Lock()
+		fn.fallbackPath = childRel
+		fn.pathMu.Unlock()
+	}
 	return child, 0
 }
 
 func (n *fuseNode) Readlink(_ context.Context) ([]byte, syscall.Errno) {
-	entry, err := n.mount.client.Lookup(n.mount.export, n.relPath())
+	rel, orphaned := n.relPath()
+	if orphaned && rel == "" {
+		return nil, syscall.ENOENT
+	}
+	entry, err := n.mount.client.Lookup(n.mount.export, rel)
 	if err != nil {
 		return nil, client.ToErrno(err)
 	}

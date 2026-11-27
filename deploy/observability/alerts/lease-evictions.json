@@ -1,0 +1,24 @@
+{
+  "displayName": "FUSE Cache - Peer Lease Evictions Detected",
+  "combiner": "OR",
+  "enabled": true,
+  "documentation": {
+    "content": "One or more fuse-client sidecars were evicted by cache-server due to ack_timeout, heartbeat_timeout, or send_buffer_overflow. Check sidecar CPU/memory throttling or network health.",
+    "mimeType": "text/markdown"
+  },
+  "conditions": [
+    {
+      "displayName": "Lease evictions > 0",
+      "conditionPrometheusQueryLanguage": {
+        "query": "sum by (reason) (increase(fusecache_server_lease_evictions_total{namespace=\"prestashop\"}[5m])) > 0",
+        "duration": "0s",
+        "evaluationInterval": "30s",
+        "alertRule": "FuseCacheLeaseEvictions",
+        "labels": {
+          "severity": "critical",
+          "component": "cache-server"
+        }
+      }
+    }
+  ]
+}

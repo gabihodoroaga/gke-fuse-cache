@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"math/rand"
 	"strings"
 	"sync"
@@ -257,15 +258,19 @@ func normalizeClientPath(p string) string {
 	return p
 }
 
-func isTransportError(err error) bool {
+func isTransportError(callerCtx context.Context, err error) bool {
 	if err == nil {
+		return false
+	}
+	// If the caller's own context was cancelled or expired, the server is not down.
+	if callerCtx != nil && callerCtx.Err() != nil {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	code := status.Code(err)
-	return code == codes.Unavailable || code == codes.DeadlineExceeded || code == codes.Canceled
+	return code == codes.Unavailable || code == codes.DeadlineExceeded
 }
 
 func (c *Client) recordRPCMetric(method string, start time.Time, err error) {
@@ -311,6 +316,9 @@ func (c *Client) superviseLoop() {
 			continue
 		}
 
+		if err != nil {
+			log.Printf("fuse-client (%s) disconnected: %v", c.cfg.ClientID, err)
+		}
 		c.setState(StateDisconnected)
 
 		jitter := time.Duration(rand.Int63n(int64(backoff/4) + 1))
@@ -366,7 +374,6 @@ func (c *Client) connectAndServe(forceFull bool) error {
 		}
 
 		sameInstance := prevInstanceID != "" && prevInstanceID == snapInstanceID
-		c.meta.ReplaceSnapshot(c.mountNames, entries)
 
 		if !sameInstance {
 			c.lru.ClearAll()
@@ -396,6 +403,7 @@ func (c *Client) connectAndServe(forceFull bool) error {
 		if prevInstanceID != "" && c.invalidator != nil {
 			c.invalidator.InvalidateAll(c.baseCtx, c.mountNames)
 		}
+		c.meta.ReplaceSnapshot(c.mountNames, entries)
 
 		var needFull bool
 		stream, wCtx, wCancel, regResp, needFull, err = c.openWatchAndRegister(snapInstanceID, snapSeq)
@@ -682,14 +690,17 @@ func (c *Client) applyAndAckEvent(
 	}
 
 	c.setLastSeq(ev.Seq)
-	return c.sendWatchWithTimeout(ctx, stream, &cachev1.WatchClientMsg{
+	c.watchSendMu.Lock()
+	err := stream.Send(&cachev1.WatchClientMsg{
 		Payload: &cachev1.WatchClientMsg_Ack{
 			Ack: &cachev1.InvalidationAck{
 				SessionId: sessionID,
 				Seq:       ev.Seq,
 			},
 		},
-	}, c.cfg.RPCTimeout)
+	})
+	c.watchSendMu.Unlock()
+	return err
 }
 
 // AcquireDirtyBytes reserves n bytes from the client-wide dirty buffer budget.
@@ -801,7 +812,7 @@ func (c *Client) ReadFile(ctx context.Context, mount, relPath string) ([]byte, *
 		stream, err := c.rpc.GetFile(rpcCtx, &cachev1.GetFileRequest{Mount: mount, Path: norm})
 		if err != nil {
 			c.recordRPCMetric("GetFile", start, err)
-			if isTransportError(err) {
+			if isTransportError(c.baseCtx, err) {
 				c.markDisconnected()
 			}
 			return LoadResult{}, ToErrno(err)
@@ -816,7 +827,7 @@ func (c *Client) ReadFile(ctx context.Context, mount, relPath string) ([]byte, *
 			}
 			if recvErr != nil {
 				c.recordRPCMetric("GetFile", start, recvErr)
-				if isTransportError(recvErr) {
+				if isTransportError(c.baseCtx, recvErr) {
 					c.markDisconnected()
 				}
 				return LoadResult{}, ToErrno(recvErr)
@@ -870,13 +881,13 @@ func (c *Client) PutFile(
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	stream, err := c.rpc.PutFile(rpcCtx)
 	if err != nil {
 		c.recordRPCMetric("PutFile", start, err)
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -897,7 +908,7 @@ func (c *Client) PutFile(
 		},
 	}); err != nil {
 		c.recordRPCMetric("PutFile", start, err)
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -912,7 +923,7 @@ func (c *Client) PutFile(
 			Payload: &cachev1.PutFileChunk_Data{Data: data[off:end]},
 		}); err != nil {
 			c.recordRPCMetric("PutFile", start, err)
-			if isTransportError(err) {
+			if isTransportError(c.baseCtx, err) {
 				c.markDisconnected()
 			}
 			return nil, ToErrno(err)
@@ -922,7 +933,7 @@ func (c *Client) PutFile(
 	resp, err := stream.CloseAndRecv()
 	c.recordRPCMetric("PutFile", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -942,7 +953,7 @@ func (c *Client) CreateFile(ctx context.Context, mount, relPath string, mode uin
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.CreateFile(rpcCtx, &cachev1.CreateFileRequest{
@@ -954,7 +965,7 @@ func (c *Client) CreateFile(ctx context.Context, mount, relPath string, mode uin
 	})
 	c.recordRPCMetric("CreateFile", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -973,7 +984,7 @@ func (c *Client) Unlink(ctx context.Context, mount, relPath string) error {
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.Unlink(rpcCtx, &cachev1.UnlinkRequest{
@@ -983,7 +994,7 @@ func (c *Client) Unlink(ctx context.Context, mount, relPath string) error {
 	})
 	c.recordRPCMetric("Unlink", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return ToErrno(err)
@@ -1002,7 +1013,7 @@ func (c *Client) Mkdir(ctx context.Context, mount, relPath string, mode uint32) 
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.Mkdir(rpcCtx, &cachev1.MkdirRequest{
@@ -1013,7 +1024,7 @@ func (c *Client) Mkdir(ctx context.Context, mount, relPath string, mode uint32) 
 	})
 	c.recordRPCMetric("Mkdir", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -1031,7 +1042,7 @@ func (c *Client) Rmdir(ctx context.Context, mount, relPath string) error {
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.Rmdir(rpcCtx, &cachev1.RmdirRequest{
@@ -1041,7 +1052,7 @@ func (c *Client) Rmdir(ctx context.Context, mount, relPath string) error {
 	})
 	c.recordRPCMetric("Rmdir", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return ToErrno(err)
@@ -1061,7 +1072,7 @@ func (c *Client) Rename(ctx context.Context, mount, oldRel, newRel string) (*cac
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.Rename(rpcCtx, &cachev1.RenameRequest{
@@ -1072,7 +1083,7 @@ func (c *Client) Rename(ctx context.Context, mount, oldRel, newRel string) (*cac
 	})
 	c.recordRPCMetric("Rename", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -1095,7 +1106,7 @@ func (c *Client) Truncate(ctx context.Context, mount, relPath string, size uint6
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.Truncate(rpcCtx, &cachev1.TruncateRequest{
@@ -1106,7 +1117,7 @@ func (c *Client) Truncate(ctx context.Context, mount, relPath string, size uint6
 	})
 	c.recordRPCMetric("Truncate", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -1125,7 +1136,7 @@ func (c *Client) SetAttr(ctx context.Context, mount, relPath string, setMode boo
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.SetAttr(rpcCtx, &cachev1.SetAttrRequest{
@@ -1139,7 +1150,7 @@ func (c *Client) SetAttr(ctx context.Context, mount, relPath string, setMode boo
 	})
 	c.recordRPCMetric("SetAttr", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)
@@ -1158,7 +1169,7 @@ func (c *Client) Symlink(ctx context.Context, mount, relPath, target string) (*c
 	sessionID, _, _ := c.currentSession()
 	start := time.Now()
 
-	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
 	defer cancel()
 
 	resp, err := c.rpc.Symlink(rpcCtx, &cachev1.SymlinkRequest{
@@ -1169,7 +1180,7 @@ func (c *Client) Symlink(ctx context.Context, mount, relPath, target string) (*c
 	})
 	c.recordRPCMetric("Symlink", start, err)
 	if err != nil {
-		if isTransportError(err) {
+		if isTransportError(c.baseCtx, err) {
 			c.markDisconnected()
 		}
 		return nil, ToErrno(err)

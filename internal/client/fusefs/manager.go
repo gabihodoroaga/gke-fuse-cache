@@ -27,10 +27,12 @@ type MountFS struct {
 	cfg        *config.ClientConfig
 	client     *client.Client
 
-	root    *fuseNode
-	server  *fuse.Server
-	mounted atomic.Bool
-	unhealthy atomic.Bool
+	root       *fuseNode
+	server     *fuse.Server
+	mounted    atomic.Bool
+	unhealthy  atomic.Bool
+	dirLockMu  sync.Mutex
+	lockedDirs map[string]int
 
 	invalCh  chan invalJob
 	stopCh   chan struct{}
@@ -50,6 +52,7 @@ func newMountFS(cfg *config.ClientConfig, cli *client.Client, mc config.MountCon
 		invalCh:    make(chan invalJob, 1024),
 		stopCh:     make(chan struct{}),
 		handles:    make(map[*writeFileHandle]struct{}),
+		lockedDirs: make(map[string]int),
 	}
 	m.root = &fuseNode{mount: m}
 	m.workerWg.Add(1)
@@ -62,6 +65,29 @@ func (m *MountFS) stopWorker() {
 		close(m.stopCh)
 	})
 	m.workerWg.Wait()
+}
+
+func (m *MountFS) lockDir(relDir string) {
+	m.dirLockMu.Lock()
+	m.lockedDirs[relDir]++
+	m.dirLockMu.Unlock()
+}
+
+func (m *MountFS) unlockDir(relDir string) {
+	m.dirLockMu.Lock()
+	if n := m.lockedDirs[relDir] - 1; n <= 0 {
+		delete(m.lockedDirs, relDir)
+	} else {
+		m.lockedDirs[relDir] = n
+	}
+	m.dirLockMu.Unlock()
+}
+
+func (m *MountFS) isDirLocked(relDir string) bool {
+	m.dirLockMu.Lock()
+	locked := m.lockedDirs[relDir] > 0
+	m.dirLockMu.Unlock()
+	return locked
 }
 
 func (m *MountFS) registerWriteHandle(h *writeFileHandle) {

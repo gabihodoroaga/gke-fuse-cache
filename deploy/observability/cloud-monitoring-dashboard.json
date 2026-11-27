@@ -1,0 +1,179 @@
+{
+  "displayName": "GKE FUSE Cache - PrestaShop",
+  "gridLayout": {
+    "columns": "2",
+    "widgets": [
+      {
+        "title": "Sidecar Cache Hit Ratio (%)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "100 * (sum by (pod) (rate(fusecache_client_cache_hits_total{namespace=\"prestashop\"}[5m])) / clamp_min(sum by (pod) (rate(fusecache_client_cache_hits_total{namespace=\"prestashop\"}[5m])) + sum by (pod) (rate(fusecache_client_cache_misses_total{namespace=\"prestashop\"}[5m])), 1e-9))"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "label": "Hit Ratio (%)",
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "Sidecar Unified LRU & Dirty Buffer Bytes",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "fusecache_client_cache_used_bytes{namespace=\"prestashop\"}"
+              },
+              "plotType": "LINE"
+            },
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "fusecache_client_dirty_buffer_bytes{namespace=\"prestashop\"}"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "label": "Bytes",
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "Sidecar Connection State (1=CONNECTED, 2=DISCONNECTED, 3=RESYNCING)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "fusecache_client_connection_state{namespace=\"prestashop\"}"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "Cache Server Active Sessions & Lease Evictions/min",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "fusecache_server_active_sessions{namespace=\"prestashop\"}"
+              },
+              "plotType": "LINE"
+            },
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "sum by (reason) (rate(fusecache_server_lease_evictions_total{namespace=\"prestashop\"}[5m])) * 60"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "Synchronous Invalidation Barrier Latency (p50 / p95 / p99)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "histogram_quantile(0.50, sum by (le) (rate(fusecache_server_invalidation_barrier_duration_seconds_bucket{namespace=\"prestashop\"}[5m])))"
+              },
+              "plotType": "LINE"
+            },
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(fusecache_server_invalidation_barrier_duration_seconds_bucket{namespace=\"prestashop\"}[5m])))"
+              },
+              "plotType": "LINE"
+            },
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "histogram_quantile(0.99, sum by (le) (rate(fusecache_server_invalidation_barrier_duration_seconds_bucket{namespace=\"prestashop\"}[5m])))"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "label": "Seconds",
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "Client gRPC Latency p99 by Method",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "histogram_quantile(0.99, sum by (le, method) (rate(fusecache_client_rpc_duration_seconds_bucket{namespace=\"prestashop\"}[5m])))"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "label": "Seconds",
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "LRU Evictions/s & Resyncs/min",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "sum by (pod) (rate(fusecache_client_cache_evictions_total{namespace=\"prestashop\"}[5m]))"
+              },
+              "plotType": "LINE"
+            },
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "sum by (type) (rate(fusecache_client_resyncs_total{namespace=\"prestashop\"}[5m])) * 60"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "scale": "LINEAR"
+          }
+        }
+      },
+      {
+        "title": "GKE Container Memory Limit Utilization (fuse-client & cache-server)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "prometheusQuery": "kubernetes_io:container_memory_limit_utilization{namespace_name=\"prestashop\",container_name=~\"fuse-client|cache-server\"}"
+              },
+              "plotType": "LINE"
+            }
+          ],
+          "timeshiftDuration": "0s",
+          "yAxis": {
+            "label": "Ratio (0-1)",
+            "scale": "LINEAR"
+          }
+        }
+      }
+    ]
+  }
+}

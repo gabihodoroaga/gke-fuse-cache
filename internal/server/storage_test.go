@@ -572,3 +572,61 @@ func BenchmarkStartupScan40kFiles(b *testing.B) {
 		}
 	}
 }
+
+func TestMetaIndexMonotonicInodesNeverReused(t *testing.T) {
+	st := newTestStorage(t, []string{"img"}, false)
+	ctx := context.Background()
+
+	c1, _, err := st.CreateFile(ctx, "s1", "img", "a.jpg", 0o644, true)
+	if err != nil {
+		t.Fatalf("CreateFile a.jpg: %v", err)
+	}
+	if c1.Ino <= 1 {
+		t.Fatalf("expected synthetic Ino > 1, got %d", c1.Ino)
+	}
+
+	p1, _, err := st.PutFile(ctx, "s1", "img", "a.jpg", 0o644, false, 0, false, strings.NewReader("v1"))
+	if err != nil {
+		t.Fatalf("PutFile a.jpg: %v", err)
+	}
+	if p1.Ino != c1.Ino {
+		t.Fatalf("in-place PutFile changed Ino: got %d, want %d", p1.Ino, c1.Ino)
+	}
+
+	// Verify GetFile returns synthetic Ino matching MetaIndex.
+	entry, data, err := readFileViaStorage(t, st, "img", "a.jpg", 0)
+	if err != nil || string(data) != "v1" {
+		t.Fatalf("readFileViaStorage: err=%v data=%q", err, data)
+	}
+	if entry.Ino != c1.Ino {
+		t.Fatalf("GetFile Ino mismatch: got %d, want %d", entry.Ino, c1.Ino)
+	}
+
+	// Create target b.jpg, then rename a.jpg -> b.jpg: b.jpg gets a.jpg's Ino.
+	b1, _, err := st.CreateFile(ctx, "s1", "img", "b.jpg", 0o644, true)
+	if err != nil {
+		t.Fatalf("CreateFile b.jpg: %v", err)
+	}
+	if b1.Ino <= c1.Ino {
+		t.Fatalf("expected strictly increasing Ino for b.jpg: b1=%d c1=%d", b1.Ino, c1.Ino)
+	}
+	ren, _, err := st.Rename(ctx, "s1", "img", "a.jpg", "b.jpg")
+	if err != nil {
+		t.Fatalf("Rename a.jpg -> b.jpg: %v", err)
+	}
+	if ren.Ino != c1.Ino {
+		t.Fatalf("Rename did not preserve source Ino: got %d, want %d", ren.Ino, c1.Ino)
+	}
+
+	// Unlink b.jpg and recreate b.jpg: must get a brand new never-reused Ino.
+	if _, err := st.Unlink(ctx, "s1", "img", "b.jpg"); err != nil {
+		t.Fatalf("Unlink b.jpg: %v", err)
+	}
+	b2, _, err := st.CreateFile(ctx, "s1", "img", "b.jpg", 0o644, true)
+	if err != nil {
+		t.Fatalf("recreate CreateFile b.jpg: %v", err)
+	}
+	if b2.Ino <= b1.Ino || b2.Ino == c1.Ino {
+		t.Fatalf("expected fresh strictly higher Ino after Unlink+Create: b2=%d b1=%d c1=%d", b2.Ino, b1.Ino, c1.Ino)
+	}
+}
