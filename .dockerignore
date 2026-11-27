@@ -1,0 +1,8 @@
+.git
+.gitignore
+bin/
+*.test
+*.out
+.DS_Store
+tmp-*
+implementation_plan.md

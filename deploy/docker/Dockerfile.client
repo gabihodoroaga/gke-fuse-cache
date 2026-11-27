@@ -1,0 +1,21 @@
+FROM golang:1.26-bookworm AS builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/fuse-client ./cmd/fuse-client
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends fuse3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf \
+    && mkdir -p /mnt/fuse /etc/fusecache
+
+COPY --from=builder /out/fuse-client /usr/local/bin/fuse-client
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/fuse-client"]
