@@ -1,0 +1,1181 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math/rand"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+)
+
+const clientPutChunkSize = 1 << 20 // 1 MiB
+
+// ConnState represents the client's fail-fast connection state machine.
+type ConnState int32
+
+const (
+	StateInitSync     ConnState = 0
+	StateConnected    ConnState = 1
+	StateDisconnected ConnState = 2
+	StateResyncing    ConnState = 3
+)
+
+func (s ConnState) String() string {
+	switch s {
+	case StateInitSync:
+		return "init_sync"
+	case StateConnected:
+		return "connected"
+	case StateDisconnected:
+		return "disconnected"
+	case StateResyncing:
+		return "resyncing"
+	default:
+		return "unknown"
+	}
+}
+
+// InvalidationNotice describes a server-pushed invalidation event and all
+// mount-relative paths affected by it (including descendants on dir rename).
+type InvalidationNotice struct {
+	Event         *cachev1.InvalidationEvent
+	AffectedPaths []string
+}
+
+// KernelInvalidator is implemented by the FUSE layer (Phase 4) to purge Linux
+// kernel dentries/page caches prior to acknowledging an InvalidationEvent.
+type KernelInvalidator interface {
+	Invalidate(ctx context.Context, notice InvalidationNotice)
+	InvalidateAll(ctx context.Context, mounts []string)
+}
+
+// ClientOptions configures optional dependencies and test hooks for Client.
+type ClientOptions struct {
+	DialOptions         []grpc.DialOption
+	Invalidator         KernelInvalidator
+	Metrics             *metrics.ClientMetrics
+	ReconnectMinBackoff time.Duration
+	ReconnectMaxBackoff time.Duration
+}
+
+var errNeedFullResync = errors.New("full resync required")
+
+// Client is the fail-fast gRPC + in-memory cache data plane used by the FUSE daemon.
+type Client struct {
+	cfg         *config.ClientConfig
+	opts        ClientOptions
+	mountNames  []string
+	lru         *LRUCache
+	meta        *MetaMirror
+	invalidator KernelInvalidator
+	metrics     *metrics.ClientMetrics
+
+	conn    *grpc.ClientConn
+	rpc     cachev1.CacheServiceClient
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+
+	state      atomic.Int32
+	ready      atomic.Bool
+	readyOnce  sync.Once
+	readyCh    chan struct{}
+	dirtyBytes atomic.Int64
+
+	sessMu           sync.RWMutex
+	sessionID        string
+	serverInstanceID string
+	lastSeq          uint64
+	watchCancel      context.CancelFunc
+	watchSendMu      sync.Mutex
+}
+
+// NewClient constructs a Client with unified LRU cache and pinned MetaMirror.
+func NewClient(cfg *config.ClientConfig, opts ClientOptions) (*Client, error) {
+	if cfg == nil {
+		return nil, errors.New("client config is nil")
+	}
+	if opts.ReconnectMinBackoff <= 0 {
+		opts.ReconnectMinBackoff = 100 * time.Millisecond
+	}
+	if opts.ReconnectMaxBackoff <= 0 {
+		opts.ReconnectMaxBackoff = 5 * time.Second
+	}
+	if opts.ReconnectMaxBackoff < opts.ReconnectMinBackoff {
+		opts.ReconnectMaxBackoff = opts.ReconnectMinBackoff
+	}
+
+	mounts := make([]string, len(cfg.Mounts))
+	for i, m := range cfg.Mounts {
+		mounts[i] = m.Export
+	}
+
+	c := &Client{
+		cfg:         cfg,
+		opts:        opts,
+		mountNames:  mounts,
+		lru:         NewLRUCache(int64(cfg.CacheSize), opts.Metrics),
+		meta:        NewMetaMirror(mounts),
+		invalidator: opts.Invalidator,
+		metrics:     opts.Metrics,
+		readyCh:     make(chan struct{}),
+	}
+	c.setState(StateInitSync)
+	return c, nil
+}
+
+// Start dials the Cache Server and launches the background sync/watch supervisor.
+func (c *Client) Start(ctx context.Context) error {
+	dialOpts := []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(8<<20),
+			grpc.MaxCallSendMsgSize(8<<20),
+		),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                10 * time.Second,
+			Timeout:             2 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
+	dialOpts = append(dialOpts, c.opts.DialOptions...)
+
+	conn, err := grpc.NewClient(c.cfg.ServerAddr, dialOpts...)
+	if err != nil {
+		return err
+	}
+	c.conn = conn
+	c.rpc = cachev1.NewCacheServiceClient(conn)
+	c.baseCtx, c.cancel = context.WithCancel(ctx)
+
+	c.wg.Add(1)
+	go c.superviseLoop()
+	return nil
+}
+
+// Close stops all background loops and closes the underlying gRPC connection.
+func (c *Client) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.cancelActiveWatch()
+	c.wg.Wait()
+	if c.conn != nil {
+		return c.conn.Close()
+	}
+	return nil
+}
+
+// WaitReady blocks until initial sync completes or ctx is cancelled.
+func (c *Client) WaitReady(ctx context.Context) error {
+	select {
+	case <-c.readyCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Ready reports whether initial sync has completed.
+func (c *Client) Ready() bool {
+	return c.ready.Load()
+}
+
+// State returns the current connection state.
+func (c *Client) State() ConnState {
+	return ConnState(c.state.Load())
+}
+
+// LRU returns the underlying unified LRU cache.
+func (c *Client) LRU() *LRUCache {
+	return c.lru
+}
+
+// Meta returns the underlying pinned metadata mirror.
+func (c *Client) Meta() *MetaMirror {
+	return c.meta
+}
+
+func (c *Client) setState(s ConnState) {
+	c.state.Store(int32(s))
+	if c.metrics != nil {
+		c.metrics.ConnectionState.Set(float64(s))
+	}
+}
+
+func (c *Client) currentSession() (sessionID, instanceID string, lastSeq uint64) {
+	c.sessMu.RLock()
+	sessionID = c.sessionID
+	instanceID = c.serverInstanceID
+	lastSeq = c.lastSeq
+	c.sessMu.RUnlock()
+	return
+}
+
+func (c *Client) setLastSeq(seq uint64) {
+	c.sessMu.Lock()
+	if seq > c.lastSeq {
+		c.lastSeq = seq
+	}
+	c.sessMu.Unlock()
+}
+
+func (c *Client) cancelActiveWatch() {
+	c.sessMu.Lock()
+	cancel := c.watchCancel
+	c.watchCancel = nil
+	c.sessMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *Client) markDisconnected() {
+	c.setState(StateDisconnected)
+	c.cancelActiveWatch()
+}
+
+func normalizeClientPath(p string) string {
+	p = strings.TrimPrefix(p, "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	code := status.Code(err)
+	return code == codes.Unavailable || code == codes.DeadlineExceeded || code == codes.Canceled
+}
+
+func (c *Client) recordRPCMetric(method string, start time.Time, err error) {
+	if c.metrics == nil {
+		return
+	}
+	st := "ok"
+	if err != nil {
+		st = "error"
+	}
+	c.metrics.RPCLatencySecs.WithLabelValues(method, st).Observe(time.Since(start).Seconds())
+}
+
+func (c *Client) superviseLoop() {
+	defer c.wg.Done()
+
+	backoff := c.opts.ReconnectMinBackoff
+	for {
+		if c.baseCtx.Err() != nil {
+			return
+		}
+
+		if c.conn != nil {
+			c.conn.ResetConnectBackoff()
+		}
+
+		var err error
+		if !c.ready.Load() {
+			c.setState(StateInitSync)
+			err = c.connectAndServe(true)
+		} else {
+			c.setState(StateResyncing)
+			err = c.connectAndServe(false)
+		}
+
+		if c.baseCtx.Err() != nil {
+			return
+		}
+
+		if errors.Is(err, errNeedFullResync) {
+			c.setState(StateResyncing)
+			backoff = c.opts.ReconnectMinBackoff
+			continue
+		}
+
+		c.setState(StateDisconnected)
+
+		jitter := time.Duration(rand.Int63n(int64(backoff/4) + 1))
+		timer := time.NewTimer(backoff + jitter)
+		select {
+		case <-c.baseCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > c.opts.ReconnectMaxBackoff {
+			backoff = c.opts.ReconnectMaxBackoff
+		}
+	}
+}
+
+func (c *Client) connectAndServe(forceFull bool) error {
+	_, prevInstanceID, prevSeq := c.currentSession()
+
+	var (
+		stream   cachev1.CacheService_WatchClient
+		wCtx     context.Context
+		wCancel  context.CancelFunc
+		regResp  *cachev1.RegisteredResponse
+		fullSync bool
+	)
+
+	if forceFull || prevInstanceID == "" {
+		fullSync = true
+	} else {
+		var err error
+		var needFull bool
+		stream, wCtx, wCancel, regResp, needFull, err = c.openWatchAndRegister(prevInstanceID, prevSeq)
+		if err != nil {
+			return err
+		}
+		if needFull {
+			wCancel()
+			fullSync = true
+			if c.metrics != nil {
+				c.metrics.ResyncsTotal.WithLabelValues("full").Inc()
+			}
+		} else if c.metrics != nil {
+			c.metrics.ResyncsTotal.WithLabelValues("incremental").Inc()
+		}
+	}
+
+	if fullSync {
+		snapInstanceID, snapSeq, entries, err := c.fetchSnapshot()
+		if err != nil {
+			return err
+		}
+
+		sameInstance := prevInstanceID != "" && prevInstanceID == snapInstanceID
+		c.meta.ReplaceSnapshot(c.mountNames, entries)
+
+		if !sameInstance {
+			c.lru.ClearAll()
+		} else {
+			perMount := make(map[string]map[string]EntryValidator, len(c.mountNames))
+			for _, m := range c.mountNames {
+				perMount[m] = make(map[string]EntryValidator)
+			}
+			for _, e := range entries {
+				if e == nil || e.IsDir {
+					continue
+				}
+				if mv, ok := perMount[e.Mount]; ok {
+					mv[e.Path] = EntryValidator{
+						Ino:     e.Ino,
+						Size:    e.Size,
+						MtimeNs: e.MtimeNs,
+						Version: e.Version,
+					}
+				}
+			}
+			for m, valid := range perMount {
+				c.lru.ReconcileMount(m, valid)
+			}
+		}
+
+		if prevInstanceID != "" && c.invalidator != nil {
+			c.invalidator.InvalidateAll(c.baseCtx, c.mountNames)
+		}
+
+		var needFull bool
+		stream, wCtx, wCancel, regResp, needFull, err = c.openWatchAndRegister(snapInstanceID, snapSeq)
+		if err != nil {
+			return err
+		}
+		if needFull {
+			wCancel()
+			return errNeedFullResync
+		}
+	}
+
+	defer func() {
+		wCancel()
+		c.sessMu.Lock()
+		c.watchCancel = nil
+		c.sessMu.Unlock()
+	}()
+
+	c.sessMu.Lock()
+	c.sessionID = regResp.SessionId
+	c.serverInstanceID = regResp.ServerInstanceId
+	if regResp.CurrentSeq > c.lastSeq {
+		c.lastSeq = regResp.CurrentSeq
+	}
+	c.watchCancel = wCancel
+	c.sessMu.Unlock()
+
+	// Process any replayed events before marking CONNECTED.
+	for i := uint64(0); i < regResp.ReplayCount; i++ {
+		msg, err := c.recvWatchWithTimeout(wCtx, stream, c.cfg.RPCTimeout)
+		if err != nil {
+			return err
+		}
+		switch p := msg.Payload.(type) {
+		case *cachev1.WatchServerMsg_Event:
+			c.applyAndAckEvent(wCtx, stream, regResp.SessionId, p.Event)
+		case *cachev1.WatchServerMsg_FullResync:
+			return errNeedFullResync
+		}
+	}
+
+	c.ready.Store(true)
+	c.readyOnce.Do(func() { close(c.readyCh) })
+	c.setState(StateConnected)
+
+	return c.runWatchAndHeartbeat(wCtx, wCancel, stream, regResp.SessionId)
+}
+
+func (c *Client) fetchSnapshot() (string, uint64, []*cachev1.MetaEntry, error) {
+	ctx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	stream, err := c.rpc.GetSnapshot(ctx, &cachev1.GetSnapshotRequest{Mounts: c.mountNames})
+	if err != nil {
+		return "", 0, nil, err
+	}
+
+	var (
+		instanceID string
+		seq        uint64
+		entries    []*cachev1.MetaEntry
+	)
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", 0, nil, err
+		}
+		instanceID = chunk.ServerInstanceId
+		seq = chunk.CurrentSeq
+		entries = append(entries, chunk.Entries...)
+	}
+	return instanceID, seq, entries, nil
+}
+
+func (c *Client) openWatchAndRegister(prevInstanceID string, lastSeq uint64) (
+	cachev1.CacheService_WatchClient,
+	context.Context,
+	context.CancelFunc,
+	*cachev1.RegisteredResponse,
+	bool,
+	error,
+) {
+	wCtx, wCancel := context.WithCancel(c.baseCtx)
+	stream, err := c.rpc.Watch(wCtx)
+	if err != nil {
+		wCancel()
+		return nil, nil, nil, nil, false, err
+	}
+
+	regReq := &cachev1.WatchClientMsg{
+		Payload: &cachev1.WatchClientMsg_Register{
+			Register: &cachev1.RegisterRequest{
+				ClientId:             c.cfg.ClientID,
+				Mounts:               c.mountNames,
+				PrevServerInstanceId: prevInstanceID,
+				LastSeq:              lastSeq,
+			},
+		},
+	}
+	if err := c.sendWatchWithTimeout(wCtx, stream, regReq, c.cfg.RPCTimeout); err != nil {
+		wCancel()
+		return nil, nil, nil, nil, false, err
+	}
+
+	first, err := c.recvWatchWithTimeout(wCtx, stream, c.cfg.RPCTimeout)
+	if err != nil {
+		wCancel()
+		return nil, nil, nil, nil, false, err
+	}
+	if first.GetFullResync() != nil {
+		return stream, wCtx, wCancel, nil, true, nil
+	}
+	regResp := first.GetRegistered()
+	if regResp == nil {
+		wCancel()
+		return nil, nil, nil, nil, false, errors.New("unexpected Watch handshake response")
+	}
+	return stream, wCtx, wCancel, regResp, false, nil
+}
+
+func (c *Client) sendWatchWithTimeout(ctx context.Context, stream cachev1.CacheService_WatchClient, msg *cachev1.WatchClientMsg, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() {
+		c.watchSendMu.Lock()
+		err := stream.Send(msg)
+		c.watchSendMu.Unlock()
+		done <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return context.DeadlineExceeded
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) recvWatchWithTimeout(ctx context.Context, stream cachev1.CacheService_WatchClient, timeout time.Duration) (*cachev1.WatchServerMsg, error) {
+	type res struct {
+		msg *cachev1.WatchServerMsg
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		msg, err := stream.Recv()
+		done <- res{msg: msg, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.msg, r.err
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) runWatchAndHeartbeat(
+	wCtx context.Context,
+	wCancel context.CancelFunc,
+	stream cachev1.CacheService_WatchClient,
+	sessionID string,
+) error {
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	hbErrCh := make(chan error, 1)
+	var hbWg sync.WaitGroup
+	hbWg.Add(1)
+	go func() {
+		defer hbWg.Done()
+		ticker := time.NewTicker(c.cfg.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-wCtx.Done():
+				return
+			case <-ticker.C:
+				last := time.Unix(0, lastActivity.Load())
+				if time.Since(last) > c.cfg.HeartbeatInterval+c.cfg.RPCTimeout {
+					hbErrCh <- context.DeadlineExceeded
+					wCancel()
+					return
+				}
+				err := c.sendWatchWithTimeout(wCtx, stream, &cachev1.WatchClientMsg{
+					Payload: &cachev1.WatchClientMsg_Heartbeat{
+						Heartbeat: &cachev1.HeartbeatRequest{
+							SessionId:   sessionID,
+							TimestampNs: time.Now().UnixNano(),
+						},
+					},
+				}, c.cfg.RPCTimeout)
+				if err != nil {
+					hbErrCh <- err
+					wCancel()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		wCancel()
+		hbWg.Wait()
+	}()
+
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			select {
+			case hbErr := <-hbErrCh:
+				return hbErr
+			default:
+				return err
+			}
+		}
+		lastActivity.Store(time.Now().UnixNano())
+
+		switch p := msg.Payload.(type) {
+		case *cachev1.WatchServerMsg_Event:
+			if applyErr := c.applyAndAckEvent(wCtx, stream, sessionID, p.Event); applyErr != nil {
+				return applyErr
+			}
+		case *cachev1.WatchServerMsg_FullResync:
+			return errNeedFullResync
+		case *cachev1.WatchServerMsg_HeartbeatAck:
+			c.setLastSeq(p.HeartbeatAck.GetCurrentSeq())
+		}
+	}
+}
+
+func (c *Client) applyAndAckEvent(
+	ctx context.Context,
+	stream cachev1.CacheService_WatchClient,
+	sessionID string,
+	ev *cachev1.InvalidationEvent,
+) error {
+	if ev == nil {
+		return nil
+	}
+	start := time.Now()
+
+	switch ev.Kind {
+	case cachev1.InvalidationKind_INVALIDATION_KIND_PUT,
+		cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
+		cachev1.InvalidationKind_INVALIDATION_KIND_TRUNCATE,
+		cachev1.InvalidationKind_INVALIDATION_KIND_UNLINK,
+		cachev1.InvalidationKind_INVALIDATION_KIND_RMDIR,
+		cachev1.InvalidationKind_INVALIDATION_KIND_SYMLINK:
+		c.lru.Delete(ev.Mount, ev.Path)
+	case cachev1.InvalidationKind_INVALIDATION_KIND_SETATTR:
+		if ev.Entry != nil {
+			c.lru.UpdateMetaIfMatch(ev.Mount, ev.Path, ev.Entry.Ino, ev.Entry.Size, ev.Entry.Version, ev.Entry.MtimeNs)
+		} else {
+			c.lru.Delete(ev.Mount, ev.Path)
+		}
+	case cachev1.InvalidationKind_INVALIDATION_KIND_RENAME_FILE:
+		c.lru.Delete(ev.Mount, ev.Path)
+		c.lru.Delete(ev.Mount, ev.NewPath)
+	case cachev1.InvalidationKind_INVALIDATION_KIND_RENAME_DIR:
+		c.lru.EvictPrefix(ev.Mount, ev.Path)
+		c.lru.EvictPrefix(ev.Mount, ev.NewPath)
+	}
+
+	affected := c.meta.ApplyEvent(ev)
+
+	if c.invalidator != nil {
+		c.invalidator.Invalidate(ctx, InvalidationNotice{
+			Event:         ev,
+			AffectedPaths: affected,
+		})
+	}
+
+	if c.metrics != nil {
+		c.metrics.InvalidationAckDelaySecs.Observe(time.Since(start).Seconds())
+	}
+
+	c.setLastSeq(ev.Seq)
+	return c.sendWatchWithTimeout(ctx, stream, &cachev1.WatchClientMsg{
+		Payload: &cachev1.WatchClientMsg_Ack{
+			Ack: &cachev1.InvalidationAck{
+				SessionId: sessionID,
+				Seq:       ev.Seq,
+			},
+		},
+	}, c.cfg.RPCTimeout)
+}
+
+// AcquireDirtyBytes reserves n bytes from the client-wide dirty buffer budget.
+func (c *Client) AcquireDirtyBytes(n int64) error {
+	if n < 0 {
+		return nil
+	}
+	if n > int64(c.cfg.MaxFileSize) {
+		return ErrFileTooLarge
+	}
+	for {
+		cur := c.dirtyBytes.Load()
+		if cur+n > int64(c.cfg.MaxDirtyBytes) {
+			return ErrDirtyBudgetExceeded
+		}
+		if c.dirtyBytes.CompareAndSwap(cur, cur+n) {
+			if c.metrics != nil {
+				c.metrics.DirtyBytes.Set(float64(cur + n))
+			}
+			return nil
+		}
+	}
+}
+
+// ReleaseDirtyBytes returns n bytes to the client-wide dirty buffer budget.
+func (c *Client) ReleaseDirtyBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	after := c.dirtyBytes.Add(-n)
+	if after < 0 {
+		c.dirtyBytes.Store(0)
+		after = 0
+	}
+	if c.metrics != nil {
+		c.metrics.DirtyBytes.Set(float64(after))
+	}
+}
+
+// Lookup returns metadata for relPath from the local pinned MetaMirror.
+func (c *Client) Lookup(mount, relPath string) (*cachev1.MetaEntry, error) {
+	if !c.Ready() {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	entry, ok := c.meta.Get(mount, norm)
+	if !ok {
+		return nil, syscall.ENOENT
+	}
+	return entry, nil
+}
+
+// Readdir lists direct children of dirRelPath from the local pinned MetaMirror.
+func (c *Client) Readdir(mount, dirRelPath string) ([]*cachev1.MetaEntry, error) {
+	if !c.Ready() {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(dirRelPath)
+	entries, ok := c.meta.ListChildren(mount, norm)
+	if !ok {
+		return nil, syscall.ENOENT
+	}
+	return entries, nil
+}
+
+// ReadFile returns the file contents and metadata, serving from RAM even when
+// disconnected (stale-while-disconnected) and failing fast on cache misses.
+func (c *Client) ReadFile(ctx context.Context, mount, relPath string) ([]byte, *cachev1.MetaEntry, error) {
+	if !c.Ready() {
+		return nil, nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+
+	metaEntry, ok := c.meta.Get(mount, norm)
+	if ok {
+		if metaEntry.IsDir {
+			return nil, nil, syscall.EISDIR
+		}
+		if data, hit := c.lru.Get(mount, norm, metaEntry.Version); hit {
+			if c.metrics != nil {
+				c.metrics.CacheHitsTotal.Inc()
+			}
+			return data, metaEntry, nil
+		}
+	}
+
+	if c.State() != StateConnected {
+		return nil, nil, ErrDisconnected
+	}
+	if !ok {
+		return nil, nil, syscall.ENOENT
+	}
+
+	if c.metrics != nil {
+		c.metrics.CacheMissesTotal.Inc()
+	}
+
+	res, err := c.lru.DoSingleflight(ctx, mount, norm, func() (LoadResult, error) {
+		if curMeta, exists := c.meta.Get(mount, norm); exists {
+			if data, hit := c.lru.Get(mount, norm, curMeta.Version); hit {
+				return LoadResult{Data: data, Entry: curMeta}, nil
+			}
+		}
+
+		start := time.Now()
+		rpcCtx, cancel := context.WithTimeout(c.baseCtx, c.cfg.RPCTimeout)
+		defer cancel()
+
+		stream, err := c.rpc.GetFile(rpcCtx, &cachev1.GetFileRequest{Mount: mount, Path: norm})
+		if err != nil {
+			c.recordRPCMetric("GetFile", start, err)
+			if isTransportError(err) {
+				c.markDisconnected()
+			}
+			return LoadResult{}, ToErrno(err)
+		}
+
+		var fetchedEntry *cachev1.MetaEntry
+		var buf bytes.Buffer
+		for {
+			chunk, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			if recvErr != nil {
+				c.recordRPCMetric("GetFile", start, recvErr)
+				if isTransportError(recvErr) {
+					c.markDisconnected()
+				}
+				return LoadResult{}, ToErrno(recvErr)
+			}
+			if chunk.Entry != nil && fetchedEntry == nil {
+				fetchedEntry = chunk.Entry
+				if fetchedEntry.Size > 0 && fetchedEntry.Size <= uint64(c.cfg.MaxFileSize) {
+					buf.Grow(int(fetchedEntry.Size))
+				}
+			}
+			if len(chunk.Data) > 0 {
+				buf.Write(chunk.Data)
+			}
+		}
+		c.recordRPCMetric("GetFile", start, nil)
+		if fetchedEntry == nil {
+			return LoadResult{}, syscall.EIO
+		}
+
+		data := buf.Bytes()
+		if curMeta, stillThere := c.meta.Get(mount, norm); stillThere && curMeta.Version == fetchedEntry.Version && curMeta.Ino == fetchedEntry.Ino {
+			c.lru.Put(mount, norm, fetchedEntry.Ino, fetchedEntry.Version, fetchedEntry.MtimeNs, data)
+		}
+		return LoadResult{Data: data, Entry: fetchedEntry}, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return res.Data, res.Entry, nil
+}
+
+// PutFile atomically writes data to the server and waits for the synchronous
+// invalidation barrier. Files exceeding MaxFileSize fail immediately with EFBIG.
+func (c *Client) PutFile(
+	ctx context.Context,
+	mount, relPath string,
+	data []byte,
+	mode uint32,
+	setMtime bool,
+	mtimeNs int64,
+	exclusive bool,
+) (*cachev1.MetaEntry, error) {
+	if int64(len(data)) > int64(c.cfg.MaxFileSize) {
+		return nil, ErrFileTooLarge
+	}
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	stream, err := c.rpc.PutFile(rpcCtx)
+	if err != nil {
+		c.recordRPCMetric("PutFile", start, err)
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+
+	if err := stream.Send(&cachev1.PutFileChunk{
+		Payload: &cachev1.PutFileChunk_Header{
+			Header: &cachev1.PutFileHeader{
+				SessionId:    sessionID,
+				Mount:        mount,
+				Path:         norm,
+				Mode:         mode,
+				MtimeNs:      mtimeNs,
+				SetMtime:     setMtime,
+				Exclusive:    exclusive,
+				ExpectedSize: uint64(len(data)),
+			},
+		},
+	}); err != nil {
+		c.recordRPCMetric("PutFile", start, err)
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+
+	for off := 0; off < len(data); off += clientPutChunkSize {
+		end := off + clientPutChunkSize
+		if end > len(data) {
+			end = len(data)
+		}
+		if err := stream.Send(&cachev1.PutFileChunk{
+			Payload: &cachev1.PutFileChunk_Data{Data: data[off:end]},
+		}); err != nil {
+			c.recordRPCMetric("PutFile", start, err)
+			if isTransportError(err) {
+				c.markDisconnected()
+			}
+			return nil, ToErrno(err)
+		}
+	}
+
+	resp, err := stream.CloseAndRecv()
+	c.recordRPCMetric("PutFile", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+
+	c.meta.Upsert(resp.Entry)
+	c.lru.Put(mount, norm, resp.Entry.Ino, resp.Entry.Version, resp.Entry.MtimeNs, data)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
+
+func (c *Client) CreateFile(ctx context.Context, mount, relPath string, mode uint32, exclusive bool) (*cachev1.MetaEntry, error) {
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.CreateFile(rpcCtx, &cachev1.CreateFileRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+		Mode:      mode,
+		Exclusive: exclusive,
+	})
+	c.recordRPCMetric("CreateFile", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+	c.meta.Upsert(resp.Entry)
+	c.lru.Put(mount, norm, resp.Entry.Ino, resp.Entry.Version, resp.Entry.MtimeNs, nil)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
+
+func (c *Client) Unlink(ctx context.Context, mount, relPath string) error {
+	if c.State() != StateConnected {
+		return ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.Unlink(rpcCtx, &cachev1.UnlinkRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+	})
+	c.recordRPCMetric("Unlink", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return ToErrno(err)
+	}
+	c.lru.Delete(mount, norm)
+	c.meta.Remove(mount, norm)
+	c.setLastSeq(resp.Seq)
+	return nil
+}
+
+func (c *Client) Mkdir(ctx context.Context, mount, relPath string, mode uint32) (*cachev1.MetaEntry, error) {
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.Mkdir(rpcCtx, &cachev1.MkdirRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+		Mode:      mode,
+	})
+	c.recordRPCMetric("Mkdir", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+	c.meta.Upsert(resp.Entry)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
+
+func (c *Client) Rmdir(ctx context.Context, mount, relPath string) error {
+	if c.State() != StateConnected {
+		return ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.Rmdir(rpcCtx, &cachev1.RmdirRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+	})
+	c.recordRPCMetric("Rmdir", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return ToErrno(err)
+	}
+	c.lru.Delete(mount, norm)
+	c.meta.Remove(mount, norm)
+	c.setLastSeq(resp.Seq)
+	return nil
+}
+
+func (c *Client) Rename(ctx context.Context, mount, oldRel, newRel string) (*cachev1.MetaEntry, error) {
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+	oldNorm := normalizeClientPath(oldRel)
+	newNorm := normalizeClientPath(newRel)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.Rename(rpcCtx, &cachev1.RenameRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		OldPath:   oldNorm,
+		NewPath:   newNorm,
+	})
+	c.recordRPCMetric("Rename", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+	c.lru.EvictPrefix(mount, oldNorm)
+	c.lru.EvictPrefix(mount, newNorm)
+	c.meta.Rename(mount, oldNorm, newNorm, resp.Entry)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
+
+func (c *Client) Truncate(ctx context.Context, mount, relPath string, size uint64) (*cachev1.MetaEntry, error) {
+	if size > uint64(c.cfg.MaxFileSize) {
+		return nil, ErrFileTooLarge
+	}
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.Truncate(rpcCtx, &cachev1.TruncateRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+		Size:      size,
+	})
+	c.recordRPCMetric("Truncate", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+	c.lru.Delete(mount, norm)
+	c.meta.Upsert(resp.Entry)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
+
+func (c *Client) SetAttr(ctx context.Context, mount, relPath string, setMode bool, mode uint32, setMtime bool, mtimeNs int64) (*cachev1.MetaEntry, error) {
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.SetAttr(rpcCtx, &cachev1.SetAttrRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+		SetMode:   setMode,
+		Mode:      mode,
+		SetMtime:  setMtime,
+		MtimeNs:   mtimeNs,
+	})
+	c.recordRPCMetric("SetAttr", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+	c.lru.UpdateMetaIfMatch(mount, norm, resp.Entry.Ino, resp.Entry.Size, resp.Entry.Version, resp.Entry.MtimeNs)
+	c.meta.Upsert(resp.Entry)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
+
+func (c *Client) Symlink(ctx context.Context, mount, relPath, target string) (*cachev1.MetaEntry, error) {
+	if c.State() != StateConnected {
+		return nil, ErrDisconnected
+	}
+	norm := normalizeClientPath(relPath)
+	sessionID, _, _ := c.currentSession()
+	start := time.Now()
+
+	rpcCtx, cancel := context.WithTimeout(ctx, c.cfg.RPCTimeout)
+	defer cancel()
+
+	resp, err := c.rpc.Symlink(rpcCtx, &cachev1.SymlinkRequest{
+		SessionId: sessionID,
+		Mount:     mount,
+		Path:      norm,
+		Target:    target,
+	})
+	c.recordRPCMetric("Symlink", start, err)
+	if err != nil {
+		if isTransportError(err) {
+			c.markDisconnected()
+		}
+		return nil, ToErrno(err)
+	}
+	c.lru.Delete(mount, norm)
+	c.meta.Upsert(resp.Entry)
+	c.setLastSeq(resp.Seq)
+	return resp.Entry, nil
+}
