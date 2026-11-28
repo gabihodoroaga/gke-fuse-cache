@@ -9,24 +9,24 @@ This runbook covers deploying `cache-server` and migrating PrestaShop pods from 
 - **GKE Standard cluster** (Kubernetes `>= 1.29` so native sidecars `initContainers[].restartPolicy: Always` are GA).
 - **Google Cloud Managed Service for Prometheus (GMP)** enabled on the cluster (`--enable-managed-prometheus`, enabled by default on modern GKE clusters).
 - **Container privileges**: Cluster/Namespace must permit `CAP_SYS_ADMIN`, `/dev/fuse` `hostPath`, and `Bidirectional` / `HostToContainer` mount propagation on the PrestaShop node pool (no Autopilot restrictions).
-- **Artifact Registry** repository created (e.g. `us-central1-docker.pkg.dev/<PROJECT_ID>/gke-fuse-cache`).
+- **Container Registry / Cloud Build**: Images are published to `eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server` and `eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client` via [cloudbuild.yaml](file:///Users/gabrielhodoroaga/Projects/gke-fuse-cache/cloudbuild.yaml).
 
 ---
 
-## 2. Build & Push Container Images
+## 2. Build & Push Container Images (Cloud Build)
+
+Create the Cloud Build trigger for pushes to `main` on Cloud Source Repositories (`gke-fuse-cache`):
 
 ```sh
-export PROJECT_ID="your-gcp-project"
-export REGISTRY="us-central1-docker.pkg.dev/${PROJECT_ID}/gke-fuse-cache"
-export TAG="v1.0.0"
-
-docker build -f deploy/docker/Dockerfile.server -t "${REGISTRY}/cache-server:${TAG}" .
-docker build -f deploy/docker/Dockerfile.client -t "${REGISTRY}/fuse-client:${TAG}" .
-docker push "${REGISTRY}/cache-server:${TAG}"
-docker push "${REGISTRY}/fuse-client:${TAG}"
+./deploy/cloudbuild/create-trigger.sh --project aparaturafiscala-178410
 ```
 
-Update the image tags in [cache-server.yaml](file:///Users/gabrielhodoroaga/Projects/gke-fuse-cache/deploy/k8s/cache-server.yaml) and [prestashop-deployment.yaml](file:///Users/gabrielhodoroaga/Projects/gke-fuse-cache/deploy/k8s/prestashop-deployment.yaml) (or via a Kustomize `images:` overlay).
+Push to `main` (or trigger a manual build with `gcloud builds submit --project=aparaturafiscala-178410 --config=cloudbuild.yaml .`) to build and push:
+
+- `eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server:<SHORT_SHA>` and `:latest`
+- `eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client:<SHORT_SHA>` and `:latest`
+
+[cache-server.yaml](file:///Users/gabrielhodoroaga/Projects/gke-fuse-cache/deploy/k8s/cache-server.yaml) and [prestashop-deployment.yaml](file:///Users/gabrielhodoroaga/Projects/gke-fuse-cache/deploy/k8s/prestashop-deployment.yaml) default to `:latest`; to pin an immutable commit tag via Kustomize before applying, update `newTag` in [kustomization.yaml](file:///Users/gabrielhodoroaga/Projects/gke-fuse-cache/deploy/k8s/kustomization.yaml).
 
 ---
 

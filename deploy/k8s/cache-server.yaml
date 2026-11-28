@@ -66,7 +66,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: cache-server
-          image: gke-fuse-cache/cache-server:dev
+          image: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server:latest
           imagePullPolicy: IfNotPresent
           args:
             - "--config=/etc/fusecache/server.yaml"

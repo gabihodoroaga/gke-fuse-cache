@@ -68,6 +68,10 @@ func TestManifestsAndKustomize(t *testing.T) {
 	if modes := pvcSpec["accessModes"].([]any); len(modes) != 1 || modes[0] != "ReadWriteOnce" {
 		t.Fatalf("unexpected StatefulSet PVC accessModes: %v", modes)
 	}
+	srvContainers := stsSpec["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+	if got := srvContainers[0].(map[string]any)["image"]; got != "eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server:latest" {
+		t.Fatalf("cache-server image = %v, want eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server:latest", got)
+	}
 
 	// 3. Validate prestashop native sidecar Deployment + ConfigMap.
 	psDocs := decodeAllYAML(t, "prestashop-deployment.yaml")
@@ -91,6 +95,9 @@ func TestManifestsAndKustomize(t *testing.T) {
 	sidecar := initContainers[0].(map[string]any)
 	if sidecar["restartPolicy"] != "Always" {
 		t.Fatalf("sidecar restartPolicy = %v, want Always (native sidecar)", sidecar["restartPolicy"])
+	}
+	if got := sidecar["image"]; got != "eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client:latest" {
+		t.Fatalf("sidecar image = %v, want eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client:latest", got)
 	}
 	if sidecar["startupProbe"] == nil {
 		t.Fatal("sidecar missing startupProbe on /readyz")

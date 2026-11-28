@@ -29,9 +29,11 @@ High-performance, non-blocking distributed FUSE3 sidecar cache in **Go** (`hanwe
 │   │   └── fusefs/        # go-fuse/v2 nodes, handles, lock-free kernel invalidator, HTTP probes
 │   └── loadgen/           # Load generator & cross-mount coherency verifier
 ├── deploy/
+│   ├── cloudbuild/        # Cloud Build trigger creation script & validation tests
 │   ├── docker/            # Multi-stage Dockerfiles (server & client with fuse3)
 │   ├── k8s/               # GKE manifests (StatefulSet, native sidecar Deployment, NetworkPolicy, GMP PodMonitoring)
 │   └── observability/     # Cloud Monitoring dashboard JSON, PromQL alert JSONs, deploy script
+├── cloudbuild.yaml        # Cloud Build pipeline for gke-fuse-cache-server and gke-fuse-cache-client
 ├── test/
 │   ├── fuse_e2e/          # Real Linux kernel FUSE3 E2E tests
 │   ├── container_e2e/     # Multi-container mount propagation & lifecycle E2E tests
@@ -60,6 +62,9 @@ make test-container-e2e
 
 # Run Phase 6 PrestaShop load + Chaos-1/2 + LRU memory soak tests in Docker
 make test-chaos-docker
+
+# Create Cloud Build trigger for main branch (eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-{server,client})
+./deploy/cloudbuild/create-trigger.sh --project aparaturafiscala-178410
 ```
 
 See [docs/cutover-runbook.md](docs/cutover-runbook.md) for full GKE deployment and Cloud Monitoring setup instructions.

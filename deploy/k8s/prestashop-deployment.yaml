@@ -52,7 +52,7 @@ spec:
         # Native Kubernetes sidecar: starts before main containers, stays alive
         # for the pod lifetime, and terminates only after main containers exit.
         - name: fuse-client
-          image: gke-fuse-cache/fuse-client:dev
+          image: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client:latest
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
           args:

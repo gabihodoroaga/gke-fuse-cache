@@ -1,0 +1,61 @@
+substitutions:
+  _SERVER_IMAGE: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server
+  _CLIENT_IMAGE: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client
+
+steps:
+  - id: test
+    name: golang:1.26-bookworm
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        go vet ./...
+        go test -race -count=1 ./api/... ./internal/... ./deploy/...
+
+  - id: build-server
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    waitFor: ['test']
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        TAG="$${SHORT_SHA:-manual}"
+        docker pull "${_SERVER_IMAGE}:latest" || true
+        docker build \
+          -f deploy/docker/Dockerfile.server \
+          --cache-from "${_SERVER_IMAGE}:latest" \
+          -t "${_SERVER_IMAGE}:$${TAG}" \
+          -t "${_SERVER_IMAGE}:latest" \
+          .
+        docker push "${_SERVER_IMAGE}:$${TAG}"
+        docker push "${_SERVER_IMAGE}:latest"
+
+  - id: build-client
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    waitFor: ['test']
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        TAG="$${SHORT_SHA:-manual}"
+        docker pull "${_CLIENT_IMAGE}:latest" || true
+        docker build \
+          -f deploy/docker/Dockerfile.client \
+          --cache-from "${_CLIENT_IMAGE}:latest" \
+          -t "${_CLIENT_IMAGE}:$${TAG}" \
+          -t "${_CLIENT_IMAGE}:latest" \
+          .
+        docker push "${_CLIENT_IMAGE}:$${TAG}"
+        docker push "${_CLIENT_IMAGE}:latest"
+
+images:
+  - '${_SERVER_IMAGE}:latest'
+  - '${_CLIENT_IMAGE}:latest'
+
+timeout: 1200s
+
+options:
+  logging: CLOUD_LOGGING_ONLY

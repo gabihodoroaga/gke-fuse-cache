@@ -7,3 +7,9 @@ resources:
   - prestashop-deployment.yaml
   - networkpolicy.yaml
   - podmonitoring.yaml
+
+images:
+  - name: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-server
+    newTag: latest
+  - name: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client
+    newTag: latest
