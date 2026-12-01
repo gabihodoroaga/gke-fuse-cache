@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"math/rand"
 	"strings"
 	"sync"
@@ -317,7 +317,7 @@ func (c *Client) superviseLoop() {
 		}
 
 		if err != nil {
-			log.Printf("fuse-client (%s) disconnected: %v", c.cfg.ClientID, err)
+			slog.Warn("fuse-client disconnected", "client_id", c.cfg.ClientID, "error", err)
 		}
 		c.setState(StateDisconnected)
 

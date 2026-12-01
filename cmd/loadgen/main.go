@@ -4,8 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
-	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,9 +12,14 @@ import (
 	"time"
 
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/loadgen"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/logging"
 )
 
 func main() {
+	logging.InitDefault(os.Stderr, &logging.Options{
+		Level: logging.LevelFromEnv(os.LookupEnv),
+	})
+
 	mountsFlag := flag.String("mounts", "", "Comma-separated list of pod mount root directories (each containing img/ and var-cache/)")
 	seedFiles := flag.Int("seed-files", 400, "Number of seed files to generate")
 	workers := flag.Int("workers", 16, "Number of concurrent worker goroutines")
@@ -32,7 +36,8 @@ func main() {
 		}
 	}
 	if len(roots) == 0 {
-		log.Fatal("--mounts is required (e.g., --mounts=/mnt/pod1,/mnt/pod2)")
+		slog.Error("--mounts is required (e.g., --mounts=/mnt/pod1,/mnt/pod2)")
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -47,7 +52,8 @@ func main() {
 		DirSwapInterval: *dirSwapInterval,
 	})
 	if err != nil {
-		log.Fatalf("loadgen failed: %v", err)
+		slog.Error("loadgen failed", "error", err)
+		os.Exit(1)
 	}
 
 	enc := json.NewEncoder(os.Stdout)
@@ -55,8 +61,11 @@ func main() {
 	_ = enc.Encode(rep)
 
 	if *assertZero && (rep.Errors > 0 || rep.StaleReads > 0 || rep.CorruptReads > 0) {
-		fmt.Fprintf(os.Stderr, "ASSERTION FAILED: errors=%d stale=%d corrupt=%d\n",
-			rep.Errors, rep.StaleReads, rep.CorruptReads)
+		slog.Error("assertion failed",
+			"errors", rep.Errors,
+			"stale_reads", rep.StaleReads,
+			"corrupt_reads", rep.CorruptReads,
+		)
 		os.Exit(1)
 	}
 }

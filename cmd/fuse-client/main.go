@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,17 +14,23 @@ import (
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/client"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/client/fusefs"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/logging"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 func main() {
+	logging.InitDefault(os.Stdout, &logging.Options{
+		Level: logging.LevelFromEnv(os.LookupEnv),
+	})
+
 	cfgPath := flag.String("config", "", "Path to YAML configuration file")
 	flag.Parse()
 
 	cfg, err := config.LoadClientConfig(*cfgPath, os.LookupEnv)
 	if err != nil {
-		log.Fatalf("load client config: %v", err)
+		slog.Error("load client config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -39,7 +45,8 @@ func main() {
 		Metrics:     cliMetrics,
 	})
 	if err != nil {
-		log.Fatalf("init client: %v", err)
+		slog.Error("init client", "error", err)
+		os.Exit(1)
 	}
 
 	mgr := fusefs.NewManager(cfg, cli, inv, reg)
@@ -53,32 +60,38 @@ func main() {
 		}
 		go func() {
 			if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("HTTP server error: %v", err)
+				slog.Error("HTTP server error", "addr", cfg.HTTPAddr, "error", err)
 			}
 		}()
 	}
 
 	if err := cli.Start(ctx); err != nil {
-		log.Fatalf("start client transport: %v", err)
+		slog.Error("start client transport", "error", err)
+		os.Exit(1)
 	}
 
-	log.Printf("fuse-client waiting for initial metadata sync from %s...", cfg.ServerAddr)
+	slog.Info("fuse-client waiting for initial metadata sync", "server_addr", cfg.ServerAddr)
 	if err := mgr.MountAll(ctx); err != nil {
 		if ctx.Err() == nil {
-			log.Fatalf("mount filesystems: %v", err)
+			slog.Error("mount filesystems", "error", err)
+			os.Exit(1)
 		}
 	} else {
-		log.Printf("fuse-client mounted %d filesystems (uid=%d, gid=%d, cache=%s)",
-			len(cfg.Mounts), cfg.UID, cfg.GID, cfg.CacheSize)
+		slog.Info("fuse-client mounted filesystems",
+			"mounts", len(cfg.Mounts),
+			"uid", cfg.UID,
+			"gid", cfg.GID,
+			"cache_size", cfg.CacheSize.String(),
+		)
 	}
 
 	<-ctx.Done()
-	log.Println("fuse-client shutting down...")
+	slog.Info("fuse-client shutting down")
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := mgr.UnmountAll(shutCtx); err != nil {
-		log.Printf("unmount warning: %v", err)
+		slog.Warn("unmount warning", "error", err)
 	}
 	_ = cli.Close()
 	if httpServer != nil {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +14,7 @@ import (
 
 	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/logging"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/server"
 	"github.com/prometheus/client_golang/prometheus"
@@ -22,12 +23,17 @@ import (
 )
 
 func main() {
+	logging.InitDefault(os.Stdout, &logging.Options{
+		Level: logging.LevelFromEnv(os.LookupEnv),
+	})
+
 	cfgPath := flag.String("config", "", "Path to YAML configuration file")
 	flag.Parse()
 
 	cfg, err := config.LoadServerConfig(*cfgPath, os.LookupEnv)
 	if err != nil {
-		log.Fatalf("load server config: %v", err)
+		slog.Error("load server config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -38,7 +44,8 @@ func main() {
 
 	storage, err := server.NewStorage(ctx, cfg, srvMetrics)
 	if err != nil {
-		log.Fatalf("initialize storage: %v", err)
+		slog.Error("initialize storage", "error", err)
+		os.Exit(1)
 	}
 
 	leases := server.NewLeaseManager(cfg, storage.MetaIndex().CurrentSeq(), srvMetrics)
@@ -46,7 +53,8 @@ func main() {
 
 	lis, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
-		log.Fatalf("listen gRPC %s: %v", cfg.ListenAddr, err)
+		slog.Error("listen gRPC", "addr", cfg.ListenAddr, "error", err)
+		os.Exit(1)
 	}
 
 	grpcServer := grpc.NewServer(
@@ -70,20 +78,24 @@ func main() {
 		}
 		go func() {
 			if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("metrics HTTP server error: %v", err)
+				slog.Error("metrics HTTP server error", "addr", cfg.MetricsAddr, "error", err)
 			}
 		}()
 	}
 
 	go func() {
-		log.Printf("cache-server listening on %s (exports=%v, instance=%s)", cfg.ListenAddr, cfg.Exports, leases.ServerInstanceID())
+		slog.Info("cache-server listening",
+			"addr", cfg.ListenAddr,
+			"exports", cfg.Exports,
+			"instance", leases.ServerInstanceID(),
+		)
 		if err := grpcServer.Serve(lis); err != nil {
-			log.Printf("gRPC serve exited: %v", err)
+			slog.Error("gRPC serve exited", "error", err)
 		}
 	}()
 
 	<-ctx.Done()
-	log.Println("cache-server shutting down...")
+	slog.Info("cache-server shutting down")
 	leases.Close()
 	grpcServer.GracefulStop()
 	if httpServer != nil {
