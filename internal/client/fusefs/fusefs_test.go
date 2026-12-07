@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/server"
+	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
@@ -301,5 +303,157 @@ func TestInvalidatorWorkerOrdering(t *testing.T) {
 	}
 	if err := errors.New("unused"); err == nil {
 		_ = bytes.Buffer{}
+	}
+}
+
+type notifyCall struct {
+	parent uint64
+	name   string
+}
+
+type spyServerCallbacks struct {
+	mu           sync.Mutex
+	entryNotifs  []notifyCall
+	deleteNotifs []notifyCall
+}
+
+func (s *spyServerCallbacks) DeleteNotify(parent uint64, _ uint64, name string) fuse.Status {
+	s.mu.Lock()
+	s.deleteNotifs = append(s.deleteNotifs, notifyCall{parent: parent, name: name})
+	s.mu.Unlock()
+	return fuse.OK
+}
+
+func (s *spyServerCallbacks) EntryNotify(parent uint64, name string) fuse.Status {
+	s.mu.Lock()
+	s.entryNotifs = append(s.entryNotifs, notifyCall{parent: parent, name: name})
+	s.mu.Unlock()
+	return fuse.OK
+}
+
+func (s *spyServerCallbacks) InodeNotify(_ uint64, _ int64, _ int64) fuse.Status {
+	return fuse.OK
+}
+
+func (s *spyServerCallbacks) InodeRetrieveCache(_ uint64, _ int64, _ []byte) (int, fuse.Status) {
+	return 0, fuse.OK
+}
+
+func (s *spyServerCallbacks) InodeNotifyStoreCache(_ uint64, _ int64, _ []byte) fuse.Status {
+	return fuse.OK
+}
+
+func (s *spyServerCallbacks) hasEntryNotify(parent uint64, name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.entryNotifs {
+		if c.parent == parent && c.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *spyServerCallbacks) hasDeleteNotify(parent uint64, name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.deleteNotifs {
+		if c.parent == parent && c.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestInvalidatePathNotifiesNegativeDentryWhenChildNil(t *testing.T) {
+	_, cli, mgr, inv := setupFusefsTestEnv(t)
+	ctx := context.Background()
+	mImg := mgr.Mount("img")
+	if mImg == nil {
+		t.Fatal("expected img MountFS")
+	}
+
+	spy := &spyServerCallbacks{}
+	rawFS := fs.NewNodeFS(mImg.root, &fs.Options{ServerCallbacks: spy})
+	mImg.mounted.Store(true)
+	defer mImg.mounted.Store(false)
+
+	if _, err := cli.Mkdir(ctx, "img", "sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var subOut fuse.EntryOut
+	if st := rawFS.Lookup(nil, &fuse.InHeader{NodeId: 1}, "sub", &subOut); st != fuse.OK {
+		t.Fatalf("Lookup(sub) status = %v", st)
+	}
+
+	// Simulate prior negative lookup on sub/new.txt.
+	var negOut fuse.EntryOut
+	if st := rawFS.Lookup(nil, &fuse.InHeader{NodeId: subOut.NodeId}, "new.txt", &negOut); st != fuse.ENOENT {
+		t.Fatalf("expected ENOENT for negative lookup, got %v", st)
+	}
+
+	par := mImg.findInode("sub")
+	if par == nil {
+		t.Fatal("expected sub inode to exist")
+	}
+	if par.GetChild("new.txt") != nil {
+		t.Fatal("expected child new.txt to be nil")
+	}
+
+	for _, tc := range []struct {
+		kind cachev1.InvalidationKind
+		name string
+	}{
+		{cachev1.InvalidationKind_INVALIDATION_KIND_CREATE, "new.txt"},
+		{cachev1.InvalidationKind_INVALIDATION_KIND_MKDIR, "newdir"},
+		{cachev1.InvalidationKind_INVALIDATION_KIND_SYMLINK, "newlink"},
+	} {
+		inv.Invalidate(ctx, client.InvalidationNotice{
+			Event: &cachev1.InvalidationEvent{
+				Seq:   10,
+				Kind:  tc.kind,
+				Mount: "img",
+				Path:  "sub/" + tc.name,
+			},
+			AffectedPaths: []string{"sub/" + tc.name},
+		})
+		if !spy.hasEntryNotify(subOut.NodeId, tc.name) {
+			t.Fatalf("expected EntryNotify(%d, %q) for %v when child is nil", subOut.NodeId, tc.name, tc.kind)
+		}
+	}
+
+	// Locked parent directory must dispatch NotifyEntry asynchronously without deadlocking.
+	mImg.lockDir("sub")
+	inv.Invalidate(ctx, client.InvalidationNotice{
+		Event: &cachev1.InvalidationEvent{
+			Seq:   11,
+			Kind:  cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
+			Mount: "img",
+			Path:  "sub/locked.txt",
+		},
+		AffectedPaths: []string{"sub/locked.txt"},
+	})
+	mImg.unlockDir("sub")
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !spy.hasEntryNotify(subOut.NodeId, "locked.txt") {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !spy.hasEntryNotify(subOut.NodeId, "locked.txt") {
+		t.Fatalf("expected async EntryNotify(%d, %q) when parent dir locked", subOut.NodeId, "locked.txt")
+	}
+
+	// Delete event when child is nil must not call EntryNotify or DeleteNotify.
+	inv.Invalidate(ctx, client.InvalidationNotice{
+		Event: &cachev1.InvalidationEvent{
+			Seq:   12,
+			Kind:  cachev1.InvalidationKind_INVALIDATION_KIND_UNLINK,
+			Mount: "img",
+			Path:  "sub/gone.txt",
+		},
+		AffectedPaths: []string{"sub/gone.txt"},
+	})
+	if spy.hasEntryNotify(subOut.NodeId, "gone.txt") || spy.hasDeleteNotify(subOut.NodeId, "gone.txt") {
+		t.Fatal("expected no NotifyEntry/NotifyDelete for UNLINK when child is nil")
 	}
 }

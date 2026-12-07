@@ -91,11 +91,12 @@ type Client struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	state      atomic.Int32
-	ready      atomic.Bool
-	readyOnce  sync.Once
-	readyCh    chan struct{}
-	dirtyBytes atomic.Int64
+	state           atomic.Int32
+	ready           atomic.Bool
+	forceFullResync atomic.Bool
+	readyOnce       sync.Once
+	readyCh         chan struct{}
+	dirtyBytes      atomic.Int64
 
 	sessMu           sync.RWMutex
 	sessionID        string
@@ -250,6 +251,14 @@ func (c *Client) markDisconnected() {
 	c.cancelActiveWatch()
 }
 
+func (c *Client) triggerFullResync() {
+	c.forceFullResync.Store(true)
+	if c.ready.Load() {
+		c.setState(StateResyncing)
+	}
+	c.cancelActiveWatch()
+}
+
 func normalizeClientPath(p string) string {
 	p = strings.TrimPrefix(p, "/")
 	if p == "." {
@@ -297,20 +306,20 @@ func (c *Client) superviseLoop() {
 			c.conn.ResetConnectBackoff()
 		}
 
-		var err error
+		forceFull := !c.ready.Load() || c.forceFullResync.Load()
 		if !c.ready.Load() {
 			c.setState(StateInitSync)
-			err = c.connectAndServe(true)
 		} else {
 			c.setState(StateResyncing)
-			err = c.connectAndServe(false)
 		}
+		err := c.connectAndServe(forceFull)
 
 		if c.baseCtx.Err() != nil {
 			return
 		}
 
 		if errors.Is(err, errNeedFullResync) {
+			c.forceFullResync.Store(true)
 			c.setState(StateResyncing)
 			backoff = c.opts.ReconnectMinBackoff
 			continue
@@ -349,6 +358,9 @@ func (c *Client) connectAndServe(forceFull bool) error {
 
 	if forceFull || prevInstanceID == "" {
 		fullSync = true
+		if prevInstanceID != "" && c.metrics != nil {
+			c.metrics.ResyncsTotal.WithLabelValues("full").Inc()
+		}
 	} else {
 		var err error
 		var needFull bool
@@ -404,6 +416,12 @@ func (c *Client) connectAndServe(forceFull bool) error {
 			c.invalidator.InvalidateAll(c.baseCtx, c.mountNames)
 		}
 		c.meta.ReplaceSnapshot(c.mountNames, entries)
+		c.sessMu.Lock()
+		c.sessionID = ""
+		c.serverInstanceID = snapInstanceID
+		c.lastSeq = snapSeq
+		c.sessMu.Unlock()
+		c.forceFullResync.Store(false)
 
 		var needFull bool
 		stream, wCtx, wCancel, regResp, needFull, err = c.openWatchAndRegister(snapInstanceID, snapSeq)
@@ -426,13 +444,11 @@ func (c *Client) connectAndServe(forceFull bool) error {
 	c.sessMu.Lock()
 	c.sessionID = regResp.SessionId
 	c.serverInstanceID = regResp.ServerInstanceId
-	if regResp.CurrentSeq > c.lastSeq {
-		c.lastSeq = regResp.CurrentSeq
-	}
 	c.watchCancel = wCancel
 	c.sessMu.Unlock()
 
-	// Process any replayed events before marking CONNECTED.
+	// Process any replayed events before advancing lastSeq to CurrentSeq or
+	// marking CONNECTED.
 	for i := uint64(0); i < regResp.ReplayCount; i++ {
 		msg, err := c.recvWatchWithTimeout(wCtx, stream, c.cfg.RPCTimeout)
 		if err != nil {
@@ -440,12 +456,15 @@ func (c *Client) connectAndServe(forceFull bool) error {
 		}
 		switch p := msg.Payload.(type) {
 		case *cachev1.WatchServerMsg_Event:
-			c.applyAndAckEvent(wCtx, stream, regResp.SessionId, p.Event)
+			if applyErr := c.applyAndAckEvent(wCtx, stream, regResp.SessionId, p.Event); applyErr != nil {
+				return applyErr
+			}
 		case *cachev1.WatchServerMsg_FullResync:
 			return errNeedFullResync
 		}
 	}
 
+	c.setLastSeq(regResp.CurrentSeq)
 	c.ready.Store(true)
 	c.readyOnce.Do(func() { close(c.readyCh) })
 	c.setState(StateConnected)
@@ -676,7 +695,17 @@ func (c *Client) applyAndAckEvent(
 		c.lru.EvictPrefix(ev.Mount, ev.NewPath)
 	}
 
-	affected := c.meta.ApplyEvent(ev)
+	affected, ok := c.meta.ApplyEvent(ev)
+	if !ok {
+		slog.Warn("fuse-client metadata mirror missing parent; forcing full resync",
+			"client_id", c.cfg.ClientID,
+			"mount", ev.Mount,
+			"path", ev.Path,
+			"seq", ev.Seq,
+		)
+		c.forceFullResync.Store(true)
+		return errNeedFullResync
+	}
 
 	if c.invalidator != nil {
 		c.invalidator.Invalidate(ctx, InvalidationNotice{
@@ -939,8 +968,11 @@ func (c *Client) PutFile(
 		return nil, ToErrno(err)
 	}
 
-	c.meta.Upsert(resp.Entry)
 	c.lru.Put(mount, norm, resp.Entry.Ino, resp.Entry.Version, resp.Entry.MtimeNs, data)
+	if !c.meta.Upsert(resp.Entry) {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }
@@ -970,8 +1002,11 @@ func (c *Client) CreateFile(ctx context.Context, mount, relPath string, mode uin
 		}
 		return nil, ToErrno(err)
 	}
-	c.meta.Upsert(resp.Entry)
 	c.lru.Put(mount, norm, resp.Entry.Ino, resp.Entry.Version, resp.Entry.MtimeNs, nil)
+	if !c.meta.Upsert(resp.Entry) {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }
@@ -1029,7 +1064,10 @@ func (c *Client) Mkdir(ctx context.Context, mount, relPath string, mode uint32) 
 		}
 		return nil, ToErrno(err)
 	}
-	c.meta.Upsert(resp.Entry)
+	if !c.meta.Upsert(resp.Entry) {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }
@@ -1090,7 +1128,10 @@ func (c *Client) Rename(ctx context.Context, mount, oldRel, newRel string) (*cac
 	}
 	c.lru.EvictPrefix(mount, oldNorm)
 	c.lru.EvictPrefix(mount, newNorm)
-	c.meta.Rename(mount, oldNorm, newNorm, resp.Entry)
+	if _, ok := c.meta.Rename(mount, oldNorm, newNorm, resp.Entry); !ok {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }
@@ -1123,7 +1164,10 @@ func (c *Client) Truncate(ctx context.Context, mount, relPath string, size uint6
 		return nil, ToErrno(err)
 	}
 	c.lru.Delete(mount, norm)
-	c.meta.Upsert(resp.Entry)
+	if !c.meta.Upsert(resp.Entry) {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }
@@ -1156,7 +1200,10 @@ func (c *Client) SetAttr(ctx context.Context, mount, relPath string, setMode boo
 		return nil, ToErrno(err)
 	}
 	c.lru.UpdateMetaIfMatch(mount, norm, resp.Entry.Ino, resp.Entry.Size, resp.Entry.Version, resp.Entry.MtimeNs)
-	c.meta.Upsert(resp.Entry)
+	if !c.meta.Upsert(resp.Entry) {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }
@@ -1186,7 +1233,10 @@ func (c *Client) Symlink(ctx context.Context, mount, relPath, target string) (*c
 		return nil, ToErrno(err)
 	}
 	c.lru.Delete(mount, norm)
-	c.meta.Upsert(resp.Entry)
+	if !c.meta.Upsert(resp.Entry) {
+		c.triggerFullResync()
+		return resp.Entry, nil
+	}
 	c.setLastSeq(resp.Seq)
 	return resp.Entry, nil
 }

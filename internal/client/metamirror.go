@@ -194,22 +194,33 @@ func (m *MetaMirror) ReplaceSnapshot(mounts []string, entries []*cachev1.MetaEnt
 	}
 }
 
-// Upsert inserts or updates a single metadata entry.
-func (m *MetaMirror) Upsert(e *cachev1.MetaEntry) {
+// Upsert inserts or updates a single metadata entry. It returns false if the
+// entry's non-empty parent directory is missing from the mirror (indicating
+// missed events and requiring a full resync).
+func (m *MetaMirror) Upsert(e *cachev1.MetaEntry) bool {
 	if e == nil {
-		return
+		return true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	tree, ok := m.mounts[e.Mount]
 	if !ok {
-		return
+		return true
 	}
 	rec := recordFromProto(e)
+	var parent, base string
+	if rec.Path != "" {
+		parent, base = splitRelPath(rec.Path)
+		if parent != "" {
+			parentRec, exists := tree.entries[parent]
+			if !exists || !parentRec.IsDir {
+				return false
+			}
+		}
+	}
 	tree.entries[rec.Path] = rec
 	if rec.Path != "" {
-		parent, base := splitRelPath(rec.Path)
 		tree.addChild(parent, base)
 	}
 	if rec.IsDir {
@@ -217,6 +228,7 @@ func (m *MetaMirror) Upsert(e *cachev1.MetaEntry) {
 			tree.children[rec.Path] = make(map[string]struct{})
 		}
 	}
+	return true
 }
 
 // Remove deletes a single metadata entry.
@@ -237,14 +249,27 @@ func (m *MetaMirror) Remove(mount, relPath string) {
 }
 
 // Rename atomically updates a file or directory subtree from oldPath to newPath,
-// returning all affected paths for kernel cache invalidation.
-func (m *MetaMirror) Rename(mount, oldPath, newPath string, updatedRoot *cachev1.MetaEntry) []string {
+// returning all affected paths for kernel cache invalidation and false if the
+// source entry or destination parent directory is missing from the mirror.
+func (m *MetaMirror) Rename(mount, oldPath, newPath string, updatedRoot *cachev1.MetaEntry) ([]string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	tree, ok := m.mounts[mount]
 	if !ok || updatedRoot == nil {
-		return nil
+		return nil, true
+	}
+
+	if oldPath != newPath {
+		if _, exists := tree.entries[oldPath]; !exists {
+			return nil, false
+		}
+		if np, _ := splitRelPath(newPath); np != "" {
+			parentRec, exists := tree.entries[np]
+			if !exists || !parentRec.IsDir {
+				return nil, false
+			}
+		}
 	}
 
 	affected := []string{oldPath}
@@ -275,7 +300,7 @@ func (m *MetaMirror) Rename(mount, oldPath, newPath string, updatedRoot *cachev1
 			delete(tree.entries, oldPath)
 		}
 		tree.entries[newPath] = rec
-		return affected
+		return affected, true
 	}
 
 	if oldPath != newPath {
@@ -332,14 +357,15 @@ func (m *MetaMirror) Rename(mount, oldPath, newPath string, updatedRoot *cachev1
 	if _, exists := tree.children[newPath]; !exists {
 		tree.children[newPath] = make(map[string]struct{})
 	}
-	return affected
+	return affected, true
 }
 
 // ApplyEvent updates the MetaMirror for a single InvalidationEvent and returns
-// the list of affected paths.
-func (m *MetaMirror) ApplyEvent(ev *cachev1.InvalidationEvent) []string {
+// the list of affected paths and whether the mirror remained consistent (false
+// triggers a full resync).
+func (m *MetaMirror) ApplyEvent(ev *cachev1.InvalidationEvent) ([]string, bool) {
 	if ev == nil {
-		return nil
+		return nil, true
 	}
 	switch ev.Kind {
 	case cachev1.InvalidationKind_INVALIDATION_KIND_PUT,
@@ -348,16 +374,18 @@ func (m *MetaMirror) ApplyEvent(ev *cachev1.InvalidationEvent) []string {
 		cachev1.InvalidationKind_INVALIDATION_KIND_SETATTR,
 		cachev1.InvalidationKind_INVALIDATION_KIND_TRUNCATE,
 		cachev1.InvalidationKind_INVALIDATION_KIND_SYMLINK:
-		m.Upsert(ev.Entry)
-		return []string{ev.Path}
+		if !m.Upsert(ev.Entry) {
+			return nil, false
+		}
+		return []string{ev.Path}, true
 	case cachev1.InvalidationKind_INVALIDATION_KIND_UNLINK,
 		cachev1.InvalidationKind_INVALIDATION_KIND_RMDIR:
 		m.Remove(ev.Mount, ev.Path)
-		return []string{ev.Path}
+		return []string{ev.Path}, true
 	case cachev1.InvalidationKind_INVALIDATION_KIND_RENAME_FILE,
 		cachev1.InvalidationKind_INVALIDATION_KIND_RENAME_DIR:
 		return m.Rename(ev.Mount, ev.Path, ev.NewPath, ev.Entry)
 	default:
-		return nil
+		return nil, true
 	}
 }

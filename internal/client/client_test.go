@@ -20,6 +20,8 @@ import (
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -538,5 +540,301 @@ func TestClientMultiPeerCoherencyAndDirectoryRename(t *testing.T) {
 	gotMoved, _, err := c2.ReadFile(ctx, "var-cache", "prod_old/twig/t.php")
 	if err != nil || !bytes.Equal(gotMoved, phpBody) {
 		t.Fatalf("c2 ReadFile moved path: got=%q err=%v", gotMoved, err)
+	}
+}
+
+type replayInterceptStream struct {
+	grpc.ServerStream
+	onRecv func(m any) error
+	onSend func(m any) error
+}
+
+func (s *replayInterceptStream) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if s.onRecv != nil {
+		return s.onRecv(m)
+	}
+	return nil
+}
+
+func (s *replayInterceptStream) SendMsg(m any) error {
+	if s.onSend != nil {
+		if err := s.onSend(m); err != nil {
+			return err
+		}
+	}
+	return s.ServerStream.SendMsg(m)
+}
+
+func TestInterruptedIncrementalReplayPreservesLastSeq(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		c2WatchCount    int
+		c2ReconnectSeqs []uint64
+		allowReconnect  = make(chan struct{})
+		ack1Received    = make(chan struct{})
+		ack1Once        sync.Once
+		c2InitialDone   = make(chan struct{})
+		c2InitialOnce   sync.Once
+	)
+
+	ss := newSwappableServer(t, t.TempDir(), grpc.StreamInterceptor(func(
+		srv any,
+		stream grpc.ServerStream,
+		info *grpc.StreamServerInfo,
+		handler grpc.StreamHandler,
+	) error {
+		if info.FullMethod != cachev1.CacheService_Watch_FullMethodName {
+			return handler(srv, stream)
+		}
+
+		var (
+			clientID      string
+			isReconnect   bool
+			attempt       int
+			sentReplayEvs int
+		)
+		wrapped := &replayInterceptStream{
+			ServerStream: stream,
+			onRecv: func(m any) error {
+				msg, ok := m.(*cachev1.WatchClientMsg)
+				if !ok {
+					return nil
+				}
+				if reg := msg.GetRegister(); reg != nil {
+					clientID = reg.ClientId
+					if clientID == "c2" {
+						mu.Lock()
+						c2WatchCount++
+						wc := c2WatchCount
+						if wc == 1 {
+							mu.Unlock()
+							c2InitialOnce.Do(func() { close(c2InitialDone) })
+						} else {
+							isReconnect = true
+							attempt = wc - 1
+							c2ReconnectSeqs = append(c2ReconnectSeqs, reg.LastSeq)
+							mu.Unlock()
+							if attempt == 1 {
+								<-allowReconnect
+							}
+						}
+					}
+				}
+				if ack := msg.GetAck(); ack != nil && clientID == "c2" && isReconnect && attempt == 1 {
+					ack1Once.Do(func() { close(ack1Received) })
+				}
+				return nil
+			},
+			onSend: func(m any) error {
+				if clientID == "c2" && isReconnect && attempt == 1 {
+					if sm, ok := m.(*cachev1.WatchServerMsg); ok && sm.GetEvent() != nil {
+						sentReplayEvs++
+						if sentReplayEvs == 2 {
+							select {
+							case <-ack1Received:
+							case <-time.After(2 * time.Second):
+								return status.Error(codes.DeadlineExceeded, "timed out waiting for ack1")
+							}
+							return status.Error(codes.Unavailable, "injected mid-replay disconnect")
+						}
+					}
+				}
+				return nil
+			},
+		}
+		return handler(srv, wrapped)
+	}))
+
+	c1 := startTestClient(t, "c1", ss, nil, nil)
+	c2 := startTestClient(t, "c2", ss, nil, nil)
+
+	select {
+	case <-c2InitialDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for c2 initial watch")
+	}
+
+	_, _, baseSeq := c2.currentSession()
+
+	// Disconnect c2 while allowReconnect is still blocked, then perform 3 mutations on c1.
+	c2.cancelActiveWatch()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c2.State() == StateDisconnected || c2.State() == StateResyncing {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ctx := context.Background()
+	if _, err := c1.Mkdir(ctx, "var-cache", "releases", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.Mkdir(ctx, "var-cache", "releases/v1", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantBody := []byte("<?php echo 'ok';")
+	if _, err := c1.PutFile(ctx, "var-cache", "releases/v1/app.php", wantBody, 0o644, false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unblock c2's first reconnect; it will receive/ack event 1 (baseSeq+1) and fail before event 2.
+	close(allowReconnect)
+
+	reconnDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(reconnDeadline) {
+		mu.Lock()
+		rc := c2WatchCount - 1
+		mu.Unlock()
+		if rc >= 2 && c2.State() == StateConnected {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if c2.State() != StateConnected {
+		t.Fatalf("c2 did not recover to StateConnected, state=%s", c2.State())
+	}
+
+	mu.Lock()
+	seqs := append([]uint64(nil), c2ReconnectSeqs...)
+	mu.Unlock()
+	if len(seqs) < 2 {
+		t.Fatalf("expected at least 2 reconnect attempts, got %v", seqs)
+	}
+	if seqs[0] != baseSeq {
+		t.Fatalf("first reconnect LastSeq = %d, want %d", seqs[0], baseSeq)
+	}
+	if seqs[1] != baseSeq+1 {
+		t.Fatalf("second reconnect LastSeq = %d, want %d (must not skip un-replayed events)", seqs[1], baseSeq+1)
+	}
+
+	entries, err := c2.Readdir("var-cache", "releases")
+	if err != nil || len(entries) != 1 || entries[0].Path != "releases/v1" {
+		t.Fatalf("c2 Readdir(releases) = %+v, err=%v", entries, err)
+	}
+	gotBody, _, err := c2.ReadFile(ctx, "var-cache", "releases/v1/app.php")
+	if err != nil || !bytes.Equal(gotBody, wantBody) {
+		t.Fatalf("c2 ReadFile(app.php) = %q, err=%v", gotBody, err)
+	}
+
+	// Verify ReplayCount == 0 still advances lastSeq to regResp.CurrentSeq.
+	cImg := startTestClient(t, "c-img", ss, func(c *config.ClientConfig) {
+		c.Mounts = []config.MountConfig{{Export: "img", MountPoint: "/mnt/fuse/img"}}
+	}, nil)
+	_, _, imgBaseSeq := cImg.currentSession()
+	cImg.cancelActiveWatch()
+	if _, err := c1.PutFile(ctx, "var-cache", "other-mount.txt", []byte("x"), 0o644, false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	imgDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(imgDeadline) {
+		_, _, cur := cImg.currentSession()
+		if cur > imgBaseSeq && cImg.State() == StateConnected {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_, _, imgAfterSeq := cImg.currentSession()
+	if imgAfterSeq <= imgBaseSeq {
+		t.Fatalf("expected ReplayCount==0 reconnect to advance lastSeq past %d, got %d", imgBaseSeq, imgAfterSeq)
+	}
+}
+
+func TestMetaMirrorUpsertRejectsMissingParent(t *testing.T) {
+	m := NewMetaMirror([]string{"var-cache"})
+	m.ReplaceSnapshot([]string{"var-cache"}, []*cachev1.MetaEntry{
+		{Mount: "var-cache", Path: "", IsDir: true, Ino: 1, Mode: 0o755},
+	})
+
+	if ok := m.Upsert(&cachev1.MetaEntry{Mount: "var-cache", Path: "top", IsDir: true, Ino: 2, Mode: 0o755}); !ok {
+		t.Fatal("expected top-level Upsert to succeed")
+	}
+	if ok := m.Upsert(&cachev1.MetaEntry{Mount: "var-cache", Path: "top/file.txt", IsDir: false, Ino: 3, Mode: 0o644}); !ok {
+		t.Fatal("expected Upsert under existing dir to succeed")
+	}
+	// Parent is a regular file, not a dir.
+	if ok := m.Upsert(&cachev1.MetaEntry{Mount: "var-cache", Path: "top/file.txt/bad", IsDir: false, Ino: 4, Mode: 0o644}); ok {
+		t.Fatal("expected Upsert under non-dir parent to return false")
+	}
+	// Parent directory is missing completely.
+	if ok := m.Upsert(&cachev1.MetaEntry{Mount: "var-cache", Path: "missing/sub", IsDir: true, Ino: 5, Mode: 0o755}); ok {
+		t.Fatal("expected Upsert with missing parent to return false")
+	}
+	if _, exists := m.Get("var-cache", "missing/sub"); exists {
+		t.Fatal("expected missing/sub not to be inserted as an orphan")
+	}
+	if _, ok := m.ApplyEvent(&cachev1.InvalidationEvent{
+		Kind:  cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
+		Mount: "var-cache",
+		Path:  "missing/sub/a.txt",
+		Entry: &cachev1.MetaEntry{Mount: "var-cache", Path: "missing/sub/a.txt", Ino: 6, Mode: 0o644},
+	}); ok {
+		t.Fatal("expected ApplyEvent with missing parent to return false")
+	}
+	if _, ok := m.Rename("var-cache", "missing/a", "top/a", &cachev1.MetaEntry{Mount: "var-cache", Path: "top/a", Ino: 7}); ok {
+		t.Fatal("expected Rename with missing oldPath to return false")
+	}
+	if _, ok := m.Rename("var-cache", "top/file.txt", "missing/file.txt", &cachev1.MetaEntry{Mount: "var-cache", Path: "missing/file.txt", Ino: 3}); ok {
+		t.Fatal("expected Rename with missing dest parent to return false")
+	}
+}
+
+type resyncSpyInvalidator struct {
+	invalidateAllCalls atomic.Int32
+}
+
+func (r *resyncSpyInvalidator) Invalidate(_ context.Context, _ InvalidationNotice) {}
+func (r *resyncSpyInvalidator) InvalidateAll(_ context.Context, _ []string) {
+	r.invalidateAllCalls.Add(1)
+}
+
+func TestClientMissingParentOnUpsertTriggersFullResync(t *testing.T) {
+	ss := newSwappableServer(t, t.TempDir())
+	spy := &resyncSpyInvalidator{}
+	c1 := startTestClient(t, "c1", ss, nil, nil)
+	c2 := startTestClient(t, "c2", ss, nil, spy)
+
+	ctx := context.Background()
+	if _, err := c1.Mkdir(ctx, "var-cache", "missing_dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.PutFile(ctx, "var-cache", "missing_dir/sibling.txt", []byte("sib"), 0o644, false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate c2 having missed missing_dir's creation.
+	c2.Meta().Remove("var-cache", "missing_dir/sibling.txt")
+	c2.Meta().Remove("var-cache", "missing_dir")
+
+	if _, err := c1.Mkdir(ctx, "var-cache", "missing_dir/sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.PutFile(ctx, "var-cache", "missing_dir/sub/file.txt", []byte("recovered"), 0o644, false, 0, false); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if spy.invalidateAllCalls.Load() >= 1 && c2.State() == StateConnected {
+			if _, err := c2.Lookup("var-cache", "missing_dir/sub/file.txt"); err == nil {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if spy.invalidateAllCalls.Load() < 1 {
+		t.Fatalf("expected full resync (InvalidateAll) to be triggered, got %d", spy.invalidateAllCalls.Load())
+	}
+	entries, err := c2.Readdir("var-cache", "missing_dir")
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("c2 Readdir(missing_dir) = %+v, err=%v; want 2 entries", entries, err)
+	}
+	got, _, err := c2.ReadFile(ctx, "var-cache", "missing_dir/sub/file.txt")
+	if err != nil || string(got) != "recovered" {
+		t.Fatalf("c2 ReadFile(missing_dir/sub/file.txt) = %q, err=%v", got, err)
 	}
 }
