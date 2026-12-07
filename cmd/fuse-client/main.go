@@ -16,6 +16,7 @@ import (
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/logging"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/version"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -26,6 +27,11 @@ func main() {
 
 	cfgPath := flag.String("config", "", "Path to YAML configuration file")
 	flag.Parse()
+
+	slog.Info("fuse-client starting",
+		"version", version.Version,
+		"commit", version.ShortCommit(),
+	)
 
 	cfg, err := config.LoadClientConfig(*cfgPath, os.LookupEnv)
 	if err != nil {

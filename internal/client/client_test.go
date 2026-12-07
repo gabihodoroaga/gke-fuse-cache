@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,8 +17,10 @@ import (
 
 	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/logging"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/server"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/version"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -836,5 +839,67 @@ func TestClientMissingParentOnUpsertTriggersFullResync(t *testing.T) {
 	got, _, err := c2.ReadFile(ctx, "var-cache", "missing_dir/sub/file.txt")
 	if err != nil || string(got) != "recovered" {
 		t.Fatalf("c2 ReadFile(missing_dir/sub/file.txt) = %q, err=%v", got, err)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestClientLogsServerVersionAfterConnect(t *testing.T) {
+	origVer, origCommit := version.Version, version.Commit
+	origLogger := slog.Default()
+	t.Cleanup(func() {
+		version.Version = origVer
+		version.Commit = origCommit
+		slog.SetDefault(origLogger)
+	})
+
+	version.Version = "1.0.3"
+	version.Commit = "81e69ca"
+
+	var logBuf syncBuffer
+	logging.InitDefault(&logBuf, nil)
+
+	ss := newSwappableServer(t, t.TempDir())
+	cli := startTestClient(t, "c-ver", ss, nil, nil)
+
+	gotVer, gotCommit := cli.ServerVersion()
+	if gotVer != "1.0.3" || gotCommit != "81e69ca" {
+		t.Fatalf("ServerVersion() = (%q, %q), want (1.0.3, 81e69ca)", gotVer, gotCommit)
+	}
+
+	var logs string
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		logs = logBuf.String()
+		if bytes.Contains([]byte(logs), []byte(`"message":"fuse-client connected to cache-server"`)) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, want := range []string{
+		`"message":"fuse-client connected to cache-server"`,
+		`"version":"1.0.3"`,
+		`"commit":"81e69ca"`,
+		`"server_version":"1.0.3"`,
+		`"server_commit":"81e69ca"`,
+	} {
+		if !bytes.Contains([]byte(logs), []byte(want)) {
+			t.Fatalf("expected log line containing %s, got:\n%s", want, logs)
+		}
 	}
 }

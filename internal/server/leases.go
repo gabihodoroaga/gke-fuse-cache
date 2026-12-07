@@ -10,6 +10,7 @@ import (
 	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/version"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -459,6 +460,8 @@ func (lm *LeaseManager) Register(req *cachev1.RegisterRequest) (*clientSession, 
 		ServerInstanceId: lm.serverInstanceID,
 		CurrentSeq:       curSeq,
 		ReplayCount:      uint64(len(replayEvents)),
+		ServerVersion:    version.Version,
+		ServerCommit:     version.ShortCommit(),
 	}
 	return sess, resp, nil
 }

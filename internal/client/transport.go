@@ -16,6 +16,7 @@ import (
 	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/version"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -101,6 +102,8 @@ type Client struct {
 	sessMu           sync.RWMutex
 	sessionID        string
 	serverInstanceID string
+	serverVersion    string
+	serverCommit     string
 	lastSeq          uint64
 	watchCancel      context.CancelFunc
 	watchSendMu      sync.Mutex
@@ -224,6 +227,16 @@ func (c *Client) currentSession() (sessionID, instanceID string, lastSeq uint64)
 	sessionID = c.sessionID
 	instanceID = c.serverInstanceID
 	lastSeq = c.lastSeq
+	c.sessMu.RUnlock()
+	return
+}
+
+// ServerVersion returns the server version and short commit hash reported during
+// the most recent Watch registration.
+func (c *Client) ServerVersion() (ver, commit string) {
+	c.sessMu.RLock()
+	ver = c.serverVersion
+	commit = c.serverCommit
 	c.sessMu.RUnlock()
 	return
 }
@@ -444,6 +457,8 @@ func (c *Client) connectAndServe(forceFull bool) error {
 	c.sessMu.Lock()
 	c.sessionID = regResp.SessionId
 	c.serverInstanceID = regResp.ServerInstanceId
+	c.serverVersion = regResp.GetServerVersion()
+	c.serverCommit = regResp.GetServerCommit()
 	c.watchCancel = wCancel
 	c.sessMu.Unlock()
 
@@ -468,6 +483,25 @@ func (c *Client) connectAndServe(forceFull bool) error {
 	c.ready.Store(true)
 	c.readyOnce.Do(func() { close(c.readyCh) })
 	c.setState(StateConnected)
+
+	srvVersion := regResp.GetServerVersion()
+	if srvVersion == "" {
+		srvVersion = "unknown"
+	}
+	srvCommit := regResp.GetServerCommit()
+	if srvCommit == "" {
+		srvCommit = "unknown"
+	}
+	slog.Info("fuse-client connected to cache-server",
+		"client_id", c.cfg.ClientID,
+		"version", version.Version,
+		"commit", version.ShortCommit(),
+		"server_version", srvVersion,
+		"server_commit", srvCommit,
+		"server_instance_id", regResp.ServerInstanceId,
+		"session_id", regResp.SessionId,
+		"current_seq", regResp.CurrentSeq,
+	)
 
 	return c.runWatchAndHeartbeat(wCtx, wCancel, stream, regResp.SessionId)
 }

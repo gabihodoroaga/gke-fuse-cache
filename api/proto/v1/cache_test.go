@@ -110,6 +110,8 @@ func TestProtoRoundTrip(t *testing.T) {
 						ServerInstanceId: "srv-uuid-1",
 						CurrentSeq:       105,
 						ReplayCount:      6,
+						ServerVersion:    "1.0.3",
+						ServerCommit:     "81e69ca",
 					},
 				},
 			},

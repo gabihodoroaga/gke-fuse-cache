@@ -17,6 +17,7 @@ import (
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/logging"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/metrics"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/server"
+	"github.com/gabihodoroaga/gke-fuse-cache/internal/version"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
@@ -29,6 +30,11 @@ func main() {
 
 	cfgPath := flag.String("config", "", "Path to YAML configuration file")
 	flag.Parse()
+
+	slog.Info("cache-server starting",
+		"version", version.Version,
+		"commit", version.ShortCommit(),
+	)
 
 	cfg, err := config.LoadServerConfig(*cfgPath, os.LookupEnv)
 	if err != nil {
@@ -88,6 +94,8 @@ func main() {
 			"addr", cfg.ListenAddr,
 			"exports", cfg.Exports,
 			"instance", leases.ServerInstanceID(),
+			"version", version.Version,
+			"commit", version.ShortCommit(),
 		)
 		if err := grpcServer.Serve(lis); err != nil {
 			slog.Error("gRPC serve exited", "error", err)

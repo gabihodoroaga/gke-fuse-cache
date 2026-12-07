@@ -1,6 +1,9 @@
 MODULE := github.com/gabihodoroaga/gke-fuse-cache
 BIN_DIR := bin
 PROTO_DIR := api/proto/v1
+VERSION ?= $(shell bash deploy/cloudbuild/calc-version.sh --version-only)
+COMMIT ?= $(shell bash deploy/cloudbuild/calc-version.sh --commit-only)
+LDFLAGS := -X $(MODULE)/internal/version.Version=$(VERSION) -X $(MODULE)/internal/version.Commit=$(COMMIT)
 
 .PHONY: all proto build test test-unit test-race test-fuse-docker docker-build test-container-e2e test-chaos-docker vet lint clean
 
@@ -14,9 +17,9 @@ proto:
 
 build:
 	@mkdir -p $(BIN_DIR)
-	go build -o $(BIN_DIR)/cache-server ./cmd/cache-server
-	go build -o $(BIN_DIR)/fuse-client ./cmd/fuse-client
-	go build -o $(BIN_DIR)/loadgen ./cmd/loadgen
+	go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/cache-server ./cmd/cache-server
+	go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/fuse-client ./cmd/fuse-client
+	go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/loadgen ./cmd/loadgen
 
 test: test-race
 
@@ -31,15 +34,15 @@ test-fuse-docker:
 		bash -c "apt-get update && apt-get install -y --no-install-recommends fuse3 && sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf && go test -race -v -count=1 ./test/fuse_e2e/..."
 
 docker-build:
-	docker build -f deploy/docker/Dockerfile.server -t gke-fuse-cache/cache-server:dev .
-	docker build -f deploy/docker/Dockerfile.client -t gke-fuse-cache/fuse-client:dev .
+	docker build --build-arg VERSION="$(VERSION)" --build-arg COMMIT="$(COMMIT)" -f deploy/docker/Dockerfile.server -t gke-fuse-cache/cache-server:dev .
+	docker build --build-arg VERSION="$(VERSION)" --build-arg COMMIT="$(COMMIT)" -f deploy/docker/Dockerfile.client -t gke-fuse-cache/fuse-client:dev .
 
 test-container-e2e: docker-build
 	bash test/container_e2e/run_e2e.sh
 
 test-chaos-docker: docker-build
 	@mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o $(BIN_DIR)/loadgen-linux ./cmd/loadgen
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/loadgen-linux ./cmd/loadgen
 	bash test/chaos_e2e/run_chaos.sh
 
 vet:

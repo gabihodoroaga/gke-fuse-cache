@@ -3,9 +3,26 @@ substitutions:
   _CLIENT_IMAGE: eu.gcr.io/aparaturafiscala-178410/gke-fuse-cache-client
 
 steps:
+  - id: version
+    name: gcr.io/cloud-builders/git
+    entrypoint: bash
+    waitFor: ['-']
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        if [ -f .git/shallow ]; then
+          git fetch --unshallow --tags || git fetch --tags
+        else
+          git fetch --tags || true
+        fi
+        bash deploy/cloudbuild/calc-version.sh --format env > .build-version.env
+        cat .build-version.env
+
   - id: test
     name: golang:1.26-bookworm
     entrypoint: bash
+    waitFor: ['-']
     args:
       - -c
       - |
@@ -16,39 +33,43 @@ steps:
   - id: build-server
     name: gcr.io/cloud-builders/docker
     entrypoint: bash
-    waitFor: ['test']
+    waitFor: ['version', 'test']
     args:
       - -c
       - |
         set -euo pipefail
-        TAG="$${SHORT_SHA:-manual}"
+        source .build-version.env
         docker pull "${_SERVER_IMAGE}:latest" || true
         docker build \
           -f deploy/docker/Dockerfile.server \
           --cache-from "${_SERVER_IMAGE}:latest" \
-          -t "${_SERVER_IMAGE}:$${TAG}" \
+          --build-arg "VERSION=$${VERSION}" \
+          --build-arg "COMMIT=$${COMMIT}" \
+          -t "${_SERVER_IMAGE}:$${VERSION}" \
           -t "${_SERVER_IMAGE}:latest" \
           .
-        docker push "${_SERVER_IMAGE}:$${TAG}"
+        docker push "${_SERVER_IMAGE}:$${VERSION}"
         docker push "${_SERVER_IMAGE}:latest"
 
   - id: build-client
     name: gcr.io/cloud-builders/docker
     entrypoint: bash
-    waitFor: ['test']
+    waitFor: ['version', 'test']
     args:
       - -c
       - |
         set -euo pipefail
-        TAG="$${SHORT_SHA:-manual}"
+        source .build-version.env
         docker pull "${_CLIENT_IMAGE}:latest" || true
         docker build \
           -f deploy/docker/Dockerfile.client \
           --cache-from "${_CLIENT_IMAGE}:latest" \
-          -t "${_CLIENT_IMAGE}:$${TAG}" \
+          --build-arg "VERSION=$${VERSION}" \
+          --build-arg "COMMIT=$${COMMIT}" \
+          -t "${_CLIENT_IMAGE}:$${VERSION}" \
           -t "${_CLIENT_IMAGE}:latest" \
           .
-        docker push "${_CLIENT_IMAGE}:$${TAG}"
+        docker push "${_CLIENT_IMAGE}:$${VERSION}"
         docker push "${_CLIENT_IMAGE}:latest"
 
 images:

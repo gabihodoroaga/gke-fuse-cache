@@ -4,8 +4,11 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
+ARG VERSION=dev
+ARG COMMIT=unknown
+
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/fuse-client ./cmd/fuse-client
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X github.com/gabihodoroaga/gke-fuse-cache/internal/version.Version=${VERSION} -X github.com/gabihodoroaga/gke-fuse-cache/internal/version.Commit=${COMMIT}" -o /out/fuse-client ./cmd/fuse-client
 
 FROM debian:bookworm-slim
 
