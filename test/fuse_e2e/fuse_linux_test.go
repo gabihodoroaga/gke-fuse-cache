@@ -465,3 +465,143 @@ func TestFuseServerKillNonBlocking(t *testing.T) {
 	}
 	_ = bytes.Equal(nil, nil)
 }
+
+func TestFuseTruncationAndInPlaceOverwriteCoherency(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.DefaultServerConfig()
+	cfg.DataDir = dataDir
+	cfg.Exports = []string{"img", "var-cache"}
+	cfg.FsyncWrites = true
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.InvalidationAckTimeout = 800 * time.Millisecond
+	cfg.LeaseTTL = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ts := &tcpServer{cfg: &cfg, addr: "127.0.0.1:0"}
+	ts.Start(t)
+	t.Cleanup(ts.Stop)
+
+	mutateClient := func(c *config.ClientConfig) {
+		c.DirectIO = false
+		c.AttrTimeout = 60 * time.Second
+		c.EntryTimeout = 60 * time.Second
+		c.MaxDirtyBytes = 128 * config.MiB
+	}
+	c1 := mountTestClient(t, "trunc-1", ts.addr, mutateClient)
+	c2 := mountTestClient(t, "trunc-2", ts.addr, mutateClient)
+
+	assertDisk := func(rel string, want []byte) {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dataDir, "var-cache", rel))
+		if err != nil {
+			t.Fatalf("server disk read %s: %v", rel, err)
+		}
+		if !bytes.Equal(b, want) {
+			t.Fatalf("server disk %s len=%d, want len=%d", rel, len(b), len(want))
+		}
+	}
+
+	// 1 & 2. Single-client and multi-client 20B -> 8B overwrite via os.WriteFile.
+	p1 := filepath.Join(c1.vcDir, "overwrite.txt")
+	p2 := filepath.Join(c2.vcDir, "overwrite.txt")
+	v1 := []byte("0123456789ABCDEFGHIJ")
+	v2 := []byte("abcdefgh")
+
+	if err := os.WriteFile(p1, v1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(p2); err != nil || !bytes.Equal(b, v1) {
+		t.Fatalf("c2 initial read: got=%q err=%v", b, err)
+	}
+	if err := os.WriteFile(p1, v2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(p1); err != nil || !bytes.Equal(b, v2) {
+		t.Fatalf("c1 after overwrite: got=%q err=%v", b, err)
+	}
+	if st, err := os.Stat(p2); err != nil || st.Size() != int64(len(v2)) {
+		t.Fatalf("c2 stat after overwrite: size=%d err=%v", st.Size(), err)
+	}
+	if b, err := os.ReadFile(p2); err != nil || !bytes.Equal(b, v2) {
+		t.Fatalf("c2 read after overwrite: got=%q err=%v", b, err)
+	}
+	assertDisk("overwrite.txt", v2)
+
+	// 3. Zero-byte truncation without Write(): Open(O_WRONLY|O_TRUNC) + Close, and os.Truncate(0).
+	f, err := os.OpenFile(p1, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(p2); err != nil || st.Size() != 0 {
+		t.Fatalf("c2 stat after O_TRUNC+Close: size=%d err=%v", st.Size(), err)
+	}
+	assertDisk("overwrite.txt", nil)
+
+	if err := os.WriteFile(p1, v1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(p1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(p2); err != nil || len(b) != 0 {
+		t.Fatalf("c2 after os.Truncate(0): got=%q err=%v", b, err)
+	}
+	assertDisk("overwrite.txt", nil)
+
+	// 4. Shrink (20 -> 5), (*os.File).Truncate, and extend (5 -> 30 with zero fill).
+	if err := os.WriteFile(p1, v1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(p1, 5); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(p2); err != nil || string(b) != "01234" {
+		t.Fatalf("c2 after shrink 20->5: got=%q err=%v", b, err)
+	}
+	assertDisk("overwrite.txt", []byte("01234"))
+
+	fh, err := os.OpenFile(p1, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.Truncate(30); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantExt := make([]byte, 30)
+	copy(wantExt, "01234")
+	if b, err := os.ReadFile(p2); err != nil || !bytes.Equal(b, wantExt) {
+		t.Fatalf("c2 after extend 5->30: got=%v err=%v", b, err)
+	}
+	assertDisk("overwrite.txt", wantExt)
+
+	// 5. Multi-chunk XML-sized overwrite (310 KiB -> 309 KiB).
+	xmlPath1 := filepath.Join(c1.vcDir, "sitemap.xml")
+	xmlPath2 := filepath.Join(c2.vcDir, "sitemap.xml")
+	bigOld := bytes.Repeat([]byte("<item>old-payload-0123456789</item>\n"), (310*1024)/36+1)[:310*1024]
+	bigNew := bytes.Repeat([]byte("<item>new-payload-abcdefghij</item>\n"), (309*1024)/36+1)[:309*1024]
+
+	if err := os.WriteFile(xmlPath1, bigOld, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(xmlPath2); err != nil || !bytes.Equal(b, bigOld) {
+		t.Fatalf("c2 initial XML mismatch: len=%d err=%v", len(b), err)
+	}
+	if err := os.WriteFile(xmlPath1, bigNew, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(xmlPath1); err != nil || !bytes.Equal(b, bigNew) {
+		t.Fatalf("c1 XML after overwrite mismatch: len=%d err=%v", len(b), err)
+	}
+	if b, err := os.ReadFile(xmlPath2); err != nil || !bytes.Equal(b, bigNew) {
+		t.Fatalf("c2 XML after overwrite mismatch: len=%d err=%v", len(b), err)
+	}
+	assertDisk("sitemap.xml", bigNew)
+}

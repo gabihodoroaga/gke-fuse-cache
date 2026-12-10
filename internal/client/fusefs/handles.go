@@ -113,33 +113,89 @@ func (h *writeFileHandle) updateAttr(setMode bool, mode uint32, setMtime bool, m
 	h.mu.Unlock()
 }
 
-func (h *writeFileHandle) truncate(size uint64) syscall.Errno {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+func (h *writeFileHandle) truncateAndCommitLocked(ctx context.Context, size uint64) (*cachev1.MetaEntry, syscall.Errno) {
 	if size > uint64(h.mount.cfg.MaxFileSize) {
-		return syscall.EFBIG
+		return nil, syscall.EFBIG
 	}
+
+	wasDirty := h.dirty
 	newLen := int(size)
-	if newLen == len(h.buf) {
-		return 0
-	}
-	if newLen < len(h.buf) {
-		h.buf = h.buf[:newLen]
-		h.dirty = true
-		return 0
-	}
-	delta := int64(newLen) - h.reserved
-	if delta > 0 {
-		if err := h.mount.client.AcquireDirtyBytes(delta); err != nil {
-			return client.ToErrno(err)
+
+	switch {
+	case newLen == 0:
+		if h.reserved > 0 {
+			h.mount.client.ReleaseDirtyBytes(h.reserved)
+			h.reserved = 0
 		}
-		h.reserved += delta
+		h.buf = nil
+	case newLen < len(h.buf):
+		shrunk := make([]byte, newLen)
+		copy(shrunk, h.buf[:newLen])
+		h.buf = shrunk
+		if excess := h.reserved - int64(newLen); excess > 0 {
+			h.mount.client.ReleaseDirtyBytes(excess)
+			h.reserved -= excess
+		}
+	case newLen > len(h.buf):
+		delta := int64(newLen) - h.reserved
+		if delta > 0 {
+			if err := h.mount.client.AcquireDirtyBytes(delta); err != nil {
+				return nil, client.ToErrno(err)
+			}
+			h.reserved += delta
+		}
+		grown := make([]byte, newLen)
+		copy(grown, h.buf)
+		h.buf = grown
 	}
-	grown := make([]byte, newLen)
-	copy(grown, h.buf)
-	h.buf = grown
-	h.dirty = true
+
+	var (
+		entry *cachev1.MetaEntry
+		err   error
+	)
+	if wasDirty {
+		entry, err = h.mount.client.PutFile(ctx, h.mount.export, h.path, h.buf, h.mode, h.setMtime, h.mtimeNs, false)
+	} else {
+		entry, err = h.mount.client.Truncate(ctx, h.mount.export, h.path, size)
+	}
+	if err != nil {
+		return nil, client.ToErrno(err)
+	}
+
+	h.dirty = false
+	h.setMtime = false
+	h.entry = entry
+	return entry, 0
+}
+
+func (h *writeFileHandle) syncTruncatedLocked(buf []byte, entry *cachev1.MetaEntry) syscall.Errno {
+	newLen := len(buf)
+	if newLen == 0 {
+		if h.reserved > 0 {
+			h.mount.client.ReleaseDirtyBytes(h.reserved)
+			h.reserved = 0
+		}
+		h.buf = nil
+	} else {
+		delta := int64(newLen) - h.reserved
+		if delta > 0 {
+			if err := h.mount.client.AcquireDirtyBytes(delta); err != nil {
+				return client.ToErrno(err)
+			}
+			h.reserved += delta
+		} else if delta < 0 {
+			h.mount.client.ReleaseDirtyBytes(-delta)
+			h.reserved += delta
+		}
+		copied := make([]byte, newLen)
+		copy(copied, buf)
+		h.buf = copied
+	}
+	h.dirty = false
+	h.setMtime = false
+	if entry != nil {
+		h.entry = entry
+	}
 	return 0
 }
 
@@ -198,11 +254,14 @@ func (h *writeFileHandle) Write(_ context.Context, data []byte, off int64) (uint
 		copy(grown, h.buf)
 		h.buf = grown
 	} else if end > int64(len(h.buf)) {
+		oldLen := len(h.buf)
 		h.buf = h.buf[:end]
+		clear(h.buf[oldLen:end])
 	}
 
 	copy(h.buf[writeOff:end], data)
 	h.dirty = true
+	h.setMtime = false
 	return uint32(len(data)), 0
 }
 

@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	cachev1 "github.com/gabihodoroaga/gke-fuse-cache/api/proto/v1"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/client"
 	"github.com/gabihodoroaga/gke-fuse-cache/internal/config"
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -173,6 +174,144 @@ func (m *MountFS) flushAllDirtyHandles(ctx context.Context) {
 	}
 }
 
+func (m *MountFS) truncatePath(ctx context.Context, relPath string, size uint64, preferred *writeFileHandle) (*cachev1.MetaEntry, syscall.Errno) {
+	if size > uint64(m.cfg.MaxFileSize) {
+		return nil, syscall.EFBIG
+	}
+
+	m.handlesMu.Lock()
+	var list []*writeFileHandle
+	for h := range m.handles {
+		list = append(list, h)
+	}
+	m.handlesMu.Unlock()
+
+	var matching []*writeFileHandle
+	seenPreferred := false
+	for _, h := range list {
+		if h == preferred {
+			seenPreferred = true
+		}
+		h.mu.Lock()
+		match := h.path == relPath
+		h.mu.Unlock()
+		if match {
+			matching = append(matching, h)
+		}
+	}
+	if preferred != nil && !seenPreferred {
+		preferred.mu.Lock()
+		match := preferred.path == relPath
+		preferred.mu.Unlock()
+		if match {
+			matching = append(matching, preferred)
+		}
+	}
+
+	if len(matching) == 0 {
+		entry, err := m.client.Truncate(ctx, m.export, relPath, size)
+		if err != nil {
+			return nil, client.ToErrno(err)
+		}
+		return entry, 0
+	}
+
+	var primary *writeFileHandle
+	if preferred != nil {
+		for _, h := range matching {
+			if h == preferred {
+				h.mu.Lock()
+				dirty := h.dirty
+				h.mu.Unlock()
+				if dirty {
+					primary = h
+				}
+				break
+			}
+		}
+	}
+	if primary == nil {
+		for _, h := range matching {
+			h.mu.Lock()
+			dirty := h.dirty
+			h.mu.Unlock()
+			if dirty {
+				primary = h
+				break
+			}
+		}
+	}
+	if primary == nil && preferred != nil {
+		for _, h := range matching {
+			if h == preferred {
+				primary = h
+				break
+			}
+		}
+	}
+	if primary == nil {
+		primary = matching[0]
+	}
+
+	primary.mu.Lock()
+	if primary.path != relPath {
+		primary.mu.Unlock()
+		entry, err := m.client.Truncate(ctx, m.export, relPath, size)
+		if err != nil {
+			return nil, client.ToErrno(err)
+		}
+		return entry, 0
+	}
+	entry, errno := primary.truncateAndCommitLocked(ctx, size)
+	var bufSnapshot []byte
+	if errno == 0 && len(matching) > 1 && len(primary.buf) > 0 {
+		bufSnapshot = make([]byte, len(primary.buf))
+		copy(bufSnapshot, primary.buf)
+	}
+	primary.mu.Unlock()
+	if errno != 0 {
+		return nil, errno
+	}
+
+	for _, h := range matching {
+		if h == primary {
+			continue
+		}
+		h.mu.Lock()
+		if h.path == relPath {
+			_ = h.syncTruncatedLocked(bufSnapshot, entry)
+		}
+		h.mu.Unlock()
+	}
+	return entry, 0
+}
+
+func (m *MountFS) updateOpenHandlesAttr(relPath string, setMode bool, mode uint32, setMtime bool, mtimeNs int64) {
+	if !setMode && !setMtime {
+		return
+	}
+	m.handlesMu.Lock()
+	var list []*writeFileHandle
+	for h := range m.handles {
+		list = append(list, h)
+	}
+	m.handlesMu.Unlock()
+
+	for _, h := range list {
+		h.mu.Lock()
+		if h.path == relPath {
+			if setMode {
+				h.mode = mode & 0o7777
+			}
+			if setMtime {
+				h.setMtime = true
+				h.mtimeNs = mtimeNs
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
 // Manager coordinates multiple simultaneous FUSE mounts, kernel invalidators,
 // dirty handle flushing, and HTTP health/readiness/metrics endpoints.
 type Manager struct {
@@ -241,9 +380,10 @@ func (mgr *Manager) MountAll(ctx context.Context) error {
 
 		opts := &fs.Options{
 			MountOptions: fuse.MountOptions{
-				AllowOther: mgr.cfg.AllowOther,
-				FsName:     "fusecache-" + mfs.export,
-				Name:       "fusecache",
+				AllowOther:        mgr.cfg.AllowOther,
+				FsName:            "fusecache-" + mfs.export,
+				Name:              "fusecache",
+				ExtraCapabilities: fuse.CAP_ATOMIC_O_TRUNC,
 			},
 			EntryTimeout: &entryTimeout,
 			AttrTimeout:  &attrTimeout,

@@ -248,9 +248,12 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 	}
 
 	var initial []byte
-	dirty := false
 	if trunc {
-		dirty = true
+		tEntry, errno := n.mount.truncatePath(ctx, rel, 0, nil)
+		if errno != 0 {
+			return nil, 0, errno
+		}
+		entry = tEntry
 	} else if entry.Size > 0 {
 		existing, _, err := n.mount.client.ReadFile(ctx, n.mount.export, rel)
 		if err != nil {
@@ -263,7 +266,7 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 		copy(initial, existing)
 	}
 
-	wfh := newWriteFileHandle(n.mount, rel, entry, entry.Mode&0o7777, flags, initial, dirty)
+	wfh := newWriteFileHandle(n.mount, rel, entry, entry.Mode&0o7777, flags, initial, false)
 	n.mount.registerWriteHandle(wfh)
 	return wfh, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -278,10 +281,30 @@ func (n *fuseNode) Create(ctx context.Context, name string, flags uint32, mode u
 
 	childRel := joinRel(parentRel, name)
 	excl := (flags & uint32(syscall.O_EXCL)) != 0
+	trunc := (flags & uint32(syscall.O_TRUNC)) != 0
 
 	entry, err := n.mount.client.CreateFile(ctx, n.mount.export, childRel, mode, excl)
 	if err != nil {
 		return nil, nil, 0, client.ToErrno(err)
+	}
+
+	var initial []byte
+	if trunc && entry.Size > 0 {
+		tEntry, errno := n.mount.truncatePath(ctx, childRel, 0, nil)
+		if errno != 0 {
+			return nil, nil, 0, errno
+		}
+		entry = tEntry
+	} else if !trunc && entry.Size > 0 {
+		existing, _, err := n.mount.client.ReadFile(ctx, n.mount.export, childRel)
+		if err != nil {
+			return nil, nil, 0, client.ToErrno(err)
+		}
+		if err := n.mount.client.AcquireDirtyBytes(int64(len(existing))); err != nil {
+			return nil, nil, 0, client.ToErrno(err)
+		}
+		initial = make([]byte, len(existing))
+		copy(initial, existing)
 	}
 
 	n.mount.fillAttr(entry, &out.Attr)
@@ -296,7 +319,7 @@ func (n *fuseNode) Create(ctx context.Context, name string, flags uint32, mode u
 		fn.fallbackPath = childRel
 		fn.pathMu.Unlock()
 	}
-	wfh := newWriteFileHandle(n.mount, childRel, entry, mode&0o7777, flags, nil, false)
+	wfh := newWriteFileHandle(n.mount, childRel, entry, entry.Mode&0o7777, flags, initial, false)
 	n.mount.registerWriteHandle(wfh)
 	return inode, wfh, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -407,41 +430,31 @@ func (n *fuseNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAt
 	// fixed configured UID/GID (e.g. 33:33) is always reported.
 	var latest *cachev1.MetaEntry
 
-	if size, hasSize := in.GetSize(); hasSize {
+	size, hasSize := in.GetSize()
+	if hasSize {
 		if size > uint64(n.mount.cfg.MaxFileSize) {
 			return syscall.EFBIG
 		}
-		if wfh, ok := fh.(*writeFileHandle); ok {
-			if errno := wfh.truncate(size); errno != 0 {
-				return errno
-			}
-			if !wfh.isDirty() {
-				entry, err := n.mount.client.Truncate(ctx, n.mount.export, rel, size)
-				if err != nil {
-					return client.ToErrno(err)
-				}
-				latest = entry
-			}
-		} else {
-			entry, err := n.mount.client.Truncate(ctx, n.mount.export, rel, size)
-			if err != nil {
-				return client.ToErrno(err)
-			}
-			latest = entry
+		wfh, _ := fh.(*writeFileHandle)
+		entry, errno := n.mount.truncatePath(ctx, rel, size, wfh)
+		if errno != 0 {
+			return errno
 		}
+		latest = entry
 	}
 
 	mode, hasMode := in.GetMode()
 	mtime, hasMtime := in.GetMTime()
+	if hasSize && (in.Valid&fuse.FATTR_MTIME_NOW) != 0 {
+		hasMtime = false
+	}
 	if hasMode || hasMtime {
 		entry, err := n.mount.client.SetAttr(ctx, n.mount.export, rel, hasMode, mode, hasMtime, mtime.UnixNano())
 		if err != nil {
 			return client.ToErrno(err)
 		}
 		latest = entry
-		if wfh, ok := fh.(*writeFileHandle); ok {
-			wfh.updateAttr(hasMode, mode, hasMtime, mtime.UnixNano())
-		}
+		n.mount.updateOpenHandlesAttr(rel, hasMode, mode, hasMtime, mtime.UnixNano())
 	}
 
 	if latest == nil {
