@@ -2,6 +2,8 @@ package fusefs
 
 import (
 	"context"
+	"errors"
+	"path"
 	"sync"
 	"syscall"
 
@@ -282,6 +284,13 @@ func (h *writeFileHandle) flushLocked(ctx context.Context) syscall.Errno {
 		return 0
 	}
 	entry, err := h.mount.client.PutFile(ctx, h.mount.export, h.path, h.buf, h.mode, h.setMtime, h.mtimeNs, false)
+	if err != nil && errors.Is(err, syscall.ENOENT) {
+		if parentRel := path.Dir(h.path); parentRel != "" && parentRel != "." {
+			if healErr := h.mount.ensureDirChain(ctx, parentRel); healErr == nil {
+				entry, err = h.mount.client.PutFile(ctx, h.mount.export, h.path, h.buf, h.mode, h.setMtime, h.mtimeNs, false)
+			}
+		}
+	}
 	if err != nil {
 		return client.ToErrno(err)
 	}

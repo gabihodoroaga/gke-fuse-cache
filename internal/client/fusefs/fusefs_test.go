@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -843,4 +845,317 @@ func TestTruncationAndInPlaceOverwriteCoherency(t *testing.T) {
 		t.Fatalf("peerB XML after overwrite: size=%d want=%d", szXMLNewB, len(bigNew))
 	}
 	assertServerDisk(xmlFile, bigNew)
+}
+
+func TestFuseSmartyConcurrentDeepDirectoryChurn(t *testing.T) {
+	srvCfg := config.DefaultServerConfig()
+	srvCfg.DataDir = t.TempDir()
+	srvCfg.Exports = []string{"img", "var-cache"}
+	srvCfg.FsyncWrites = true
+	srvCfg.ListenAddr = "bufnet"
+	srvCfg.InvalidationAckTimeout = 500 * time.Millisecond
+	srvCfg.LeaseTTL = 2 * time.Second
+	if err := srvCfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	st, err := server.NewStorage(ctx, &srvCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lm := server.NewLeaseManager(&srvCfg, st.MetaIndex().CurrentSeq(), nil)
+	lm.Start(ctx)
+
+	lis := bufconn.Listen(4 << 20)
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(8<<20), grpc.MaxSendMsgSize(8<<20))
+	cachev1.RegisterCacheServiceServer(srv, server.NewGRPCService(st, lm))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		lm.Close()
+		srv.Stop()
+		_ = lis.Close()
+	})
+
+	type fPeer struct {
+		cli   *client.Client
+		mgr   *Manager
+		rawFS fuse.RawFileSystem
+		reg   *prometheus.Registry
+	}
+	newPeer := func(id string) *fPeer {
+		cliCfg := config.DefaultClientConfig()
+		cliCfg.ClientID = id
+		cliCfg.ServerAddr = "passthrough:///bufnet"
+		cliCfg.Mounts = []config.MountConfig{
+			{Export: "img", MountPoint: "/tmp/mnt/" + id + "/img"},
+			{Export: "var-cache", MountPoint: "/tmp/mnt/" + id + "/var-cache"},
+		}
+		cliCfg.UID = 33
+		cliCfg.GID = 33
+		cliCfg.DirectIO = false
+		cliCfg.AttrTimeout = 60 * time.Second
+		cliCfg.EntryTimeout = 60 * time.Second
+		cliCfg.CacheSize = 256 * config.MiB
+		cliCfg.MaxFileSize = 128 * config.MiB
+		cliCfg.MaxDirtyBytes = 128 * config.MiB
+		if err := cliCfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+
+		reg := prometheus.NewRegistry()
+		m := metrics.NewClientMetrics(reg)
+		inv := NewMultiMountInvalidator()
+		cli, err := client.NewClient(&cliCfg, client.ClientOptions{
+			DialOptions: []grpc.DialOption{
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return lis.DialContext(ctx)
+				}),
+			},
+			Invalidator:         inv,
+			Metrics:             m,
+			ReconnectMinBackoff: 20 * time.Millisecond,
+			ReconnectMaxBackoff: 100 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewManager(&cliCfg, cli, inv, reg)
+		mVC := mgr.Mount("var-cache")
+		rawFS := fs.NewNodeFS(mVC.root, &fs.Options{ServerCallbacks: &spyServerCallbacks{}})
+		mVC.mounted.Store(true)
+		t.Cleanup(func() {
+			mVC.mounted.Store(false)
+			_ = mgr.UnmountAll(context.Background())
+			_ = cli.Close()
+		})
+
+		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := cli.WaitReady(waitCtx); err != nil {
+			t.Fatal(err)
+		}
+		return &fPeer{cli: cli, mgr: mgr, rawFS: rawFS, reg: reg}
+	}
+
+	peers := [3]*fPeer{newPeer("fp-0"), newPeer("fp-1"), newPeer("fp-2")}
+	parts := []string{"smarty", "cache", "blocknewproducts_home", "20261214", "1", "1", "2", "1", "36", "d4", "f9", "31"}
+
+	ensureDirFUSE := func(p *fPeer, segs []string) uint64 {
+		curID := uint64(1)
+		for _, seg := range segs {
+			var lOut fuse.EntryOut
+			if st := p.rawFS.Lookup(nil, &fuse.InHeader{NodeId: curID}, seg, &lOut); st == fuse.OK {
+				curID = lOut.NodeId
+				continue
+			}
+			var mOut fuse.EntryOut
+			st := p.rawFS.Mkdir(nil, &fuse.MkdirIn{
+				InHeader: fuse.InHeader{NodeId: curID},
+				Mode:     0o755,
+			}, seg, &mOut)
+			if st == fuse.OK {
+				curID = mOut.NodeId
+				continue
+			}
+			if st == fuse.Status(syscall.EEXIST) {
+				if lst := p.rawFS.Lookup(nil, &fuse.InHeader{NodeId: curID}, seg, &lOut); lst == fuse.OK {
+					curID = lOut.NodeId
+					continue
+				}
+			}
+			// Parent may have been concurrently rmdir'd; restart from root if needed.
+			return 0
+		}
+		return curID
+	}
+
+	var wg sync.WaitGroup
+	var writeFailures atomic.Int32
+	for i := 0; i < len(peers); i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p := peers[idx]
+			for iter := 0; iter < 12; iter++ {
+				var leafID uint64
+				for attempt := 0; attempt < 3 && leafID == 0; attempt++ {
+					leafID = ensureDirFUSE(p, parts)
+				}
+				if leafID == 0 {
+					writeFailures.Add(1)
+					t.Errorf("fp-%d failed to ensureDirFUSE after retries", idx)
+					continue
+				}
+				name := fmt.Sprintf("wrt-%d-%d.php", idx, iter)
+				var cOut fuse.CreateOut
+				if st := p.rawFS.Create(nil, &fuse.CreateIn{
+					InHeader: fuse.InHeader{NodeId: leafID},
+					Flags:    uint32(syscall.O_WRONLY | syscall.O_CREAT | syscall.O_TRUNC),
+					Mode:     0o644,
+				}, name, &cOut); st != fuse.OK {
+					writeFailures.Add(1)
+					t.Errorf("fp-%d Create(%s) failed: %v", idx, name, st)
+					continue
+				}
+				payload := []byte(fmt.Sprintf("<?php // %d-%d", idx, iter))
+				if _, st := p.rawFS.Write(nil, &fuse.WriteIn{
+					InHeader: fuse.InHeader{NodeId: cOut.NodeId},
+					Fh:       cOut.Fh,
+				}, payload); st != fuse.OK {
+					writeFailures.Add(1)
+					t.Errorf("fp-%d Write(%s) failed: %v", idx, name, st)
+				}
+				if st := p.rawFS.Flush(nil, &fuse.FlushIn{
+					InHeader: fuse.InHeader{NodeId: cOut.NodeId},
+					Fh:       cOut.Fh,
+				}); st != fuse.OK {
+					writeFailures.Add(1)
+					t.Errorf("fp-%d Flush(%s) failed: %v", idx, name, st)
+				}
+				p.rawFS.Release(nil, &fuse.ReleaseIn{
+					InHeader: fuse.InHeader{NodeId: cOut.NodeId},
+					Fh:       cOut.Fh,
+				})
+				_ = p.rawFS.Unlink(nil, &fuse.InHeader{NodeId: leafID}, name)
+				// Attempt Rmdir on the leaf directory to race with peers.
+				var parentOut fuse.EntryOut
+				cur := uint64(1)
+				for k := 0; k < len(parts)-1; k++ {
+					if st := p.rawFS.Lookup(nil, &fuse.InHeader{NodeId: cur}, parts[k], &parentOut); st != fuse.OK {
+						cur = 0
+						break
+					}
+					cur = parentOut.NodeId
+				}
+				if cur != 0 {
+					_ = p.rawFS.Rmdir(nil, &fuse.InHeader{NodeId: cur}, parts[len(parts)-1])
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if writeFailures.Load() != 0 {
+		t.Fatalf("expected 0 FUSE write failures, got %d", writeFailures.Load())
+	}
+	for i, p := range peers {
+		if p.cli.State() != client.StateConnected {
+			t.Fatalf("fp-%d state = %s, want StateConnected", i, p.cli.State())
+		}
+		mfs, err := p.reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() == "fusecache_client_resyncs_total" {
+				for _, m := range mf.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "type" && lp.GetValue() == "full" && m.GetCounter().GetValue() > 0 {
+							t.Fatalf("fp-%d triggered %v full resyncs, want 0", i, m.GetCounter().GetValue())
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+type blockingEntryCallbacks struct {
+	spyServerCallbacks
+	unblockCh chan struct{}
+	enteredCh chan struct{}
+	once      sync.Once
+}
+
+func (b *blockingEntryCallbacks) EntryNotify(parent uint64, name string) fuse.Status {
+	b.once.Do(func() {
+		close(b.enteredCh)
+	})
+	<-b.unblockCh
+	return b.spyServerCallbacks.EntryNotify(parent, name)
+}
+
+func TestInvalidatePathDoesNotDeadlockOnBlockedKernelNotify(t *testing.T) {
+	_, cli, mgr, inv := setupFusefsTestEnv(t)
+	ctx := context.Background()
+	mImg := mgr.Mount("img")
+	if mImg == nil {
+		t.Fatal("expected img MountFS")
+	}
+
+	cb := &blockingEntryCallbacks{
+		unblockCh: make(chan struct{}),
+		enteredCh: make(chan struct{}),
+	}
+	rawFS := fs.NewNodeFS(mImg.root, &fs.Options{ServerCallbacks: cb})
+	mImg.mounted.Store(true)
+	defer mImg.mounted.Store(false)
+
+	if _, err := cli.Mkdir(ctx, "img", "dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var dirOut fuse.EntryOut
+	if st := rawFS.Lookup(nil, &fuse.InHeader{NodeId: 1}, "dir", &dirOut); st != fuse.OK {
+		t.Fatalf("Lookup(dir) = %v", st)
+	}
+
+	// Event #1: Even without m.lockDir("dir"), Invalidate must return within <100ms
+	// when kernel EntryNotify is blocked on dir->i_rwsem.
+	start := time.Now()
+	inv.Invalidate(ctx, client.InvalidationNotice{
+		Event: &cachev1.InvalidationEvent{
+			Seq: 1, Kind: cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
+			Mount: "img", Path: "dir/f0",
+		},
+		AffectedPaths: []string{"dir/f0"},
+	})
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("first blocked Invalidate took %s, want <100ms", elapsed)
+	}
+	<-cb.enteredCh
+
+	// Events #2..#5: Must queue onto the active FIFO and return immediately (<10ms total).
+	startQ := time.Now()
+	for i := 1; i <= 4; i++ {
+		name := fmt.Sprintf("f%d", i)
+		inv.Invalidate(ctx, client.InvalidationNotice{
+			Event: &cachev1.InvalidationEvent{
+				Seq: uint64(i + 1), Kind: cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
+				Mount: "img", Path: "dir/" + name,
+			},
+			AffectedPaths: []string{"dir/" + name},
+		})
+	}
+	if elapsed := time.Since(startQ); elapsed > 10*time.Millisecond {
+		t.Fatalf("queued Invalidates took %s, want <10ms", elapsed)
+	}
+
+	// Unblock kernel notify and verify all 5 events drain in strict FIFO order.
+	close(cb.unblockCh)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cb.mu.Lock()
+		n := len(cb.entryNotifs)
+		cb.mu.Unlock()
+		if n == 5 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if len(cb.entryNotifs) != 5 {
+		t.Fatalf("got %d EntryNotify calls, want 5", len(cb.entryNotifs))
+	}
+	for i := 0; i < 5; i++ {
+		want := fmt.Sprintf("f%d", i)
+		if cb.entryNotifs[i].name != want {
+			t.Fatalf("entryNotifs[%d] = %q, want %q", i, cb.entryNotifs[i].name, want)
+		}
+	}
 }

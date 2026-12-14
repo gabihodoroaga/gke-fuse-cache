@@ -2,6 +2,7 @@ package fusefs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -32,8 +33,9 @@ type MountFS struct {
 	server     *fuse.Server
 	mounted    atomic.Bool
 	unhealthy  atomic.Bool
-	dirLockMu  sync.Mutex
-	lockedDirs map[string]int
+	dirLockMu   sync.Mutex
+	lockedDirs  map[string]int
+	dirNotifies map[string]*dirNotifyQueue
 
 	invalCh  chan invalJob
 	stopCh   chan struct{}
@@ -44,6 +46,13 @@ type MountFS struct {
 	handles   map[*writeFileHandle]struct{}
 }
 
+type dirNotifyQueue struct {
+	fns  []func()
+	done chan struct{}
+}
+
+const dirNotifySyncWait = 5 * time.Millisecond
+
 func newMountFS(cfg *config.ClientConfig, cli *client.Client, mc config.MountConfig) *MountFS {
 	m := &MountFS{
 		export:     mc.Export,
@@ -52,8 +61,9 @@ func newMountFS(cfg *config.ClientConfig, cli *client.Client, mc config.MountCon
 		client:     cli,
 		invalCh:    make(chan invalJob, 1024),
 		stopCh:     make(chan struct{}),
-		handles:    make(map[*writeFileHandle]struct{}),
-		lockedDirs: make(map[string]int),
+		handles:     make(map[*writeFileHandle]struct{}),
+		lockedDirs:  make(map[string]int),
+		dirNotifies: make(map[string]*dirNotifyQueue),
 	}
 	m.root = &fuseNode{mount: m}
 	m.workerWg.Add(1)
@@ -89,6 +99,52 @@ func (m *MountFS) isDirLocked(relDir string) bool {
 	locked := m.lockedDirs[relDir] > 0
 	m.dirLockMu.Unlock()
 	return locked
+}
+
+func (m *MountFS) runDirNotify(parPath string, fn func()) {
+	m.dirLockMu.Lock()
+	if q, active := m.dirNotifies[parPath]; active {
+		q.fns = append(q.fns, fn)
+		m.dirLockMu.Unlock()
+		return
+	}
+	locked := m.lockedDirs[parPath] > 0
+	q := &dirNotifyQueue{
+		fns:  []func(){fn},
+		done: make(chan struct{}),
+	}
+	m.dirNotifies[parPath] = q
+	m.dirLockMu.Unlock()
+
+	go func() {
+		defer close(q.done)
+		for {
+			m.dirLockMu.Lock()
+			if len(q.fns) == 0 {
+				delete(m.dirNotifies, parPath)
+				m.dirLockMu.Unlock()
+				return
+			}
+			next := q.fns[0]
+			q.fns[0] = nil
+			q.fns = q.fns[1:]
+			m.dirLockMu.Unlock()
+
+			next()
+		}
+	}()
+
+	if locked {
+		return
+	}
+
+	timer := time.NewTimer(dirNotifySyncWait)
+	defer timer.Stop()
+	select {
+	case <-q.done:
+	case <-timer.C:
+	case <-m.stopCh:
+	}
 }
 
 func (m *MountFS) registerWriteHandle(h *writeFileHandle) {
@@ -172,6 +228,33 @@ func (m *MountFS) flushAllDirtyHandles(ctx context.Context) {
 	for _, h := range list {
 		_ = h.Flush(ctx)
 	}
+}
+
+// ensureDirChain recreates any ancestor directories of dirRel that may have
+// been concurrently pruned by a peer's rmdir between VFS Lookup and Create/Mkdir/Flush.
+func (m *MountFS) ensureDirChain(ctx context.Context, dirRel string) error {
+	if dirRel == "" {
+		return nil
+	}
+	parts := strings.Split(dirRel, "/")
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		if _, err := m.client.Mkdir(ctx, m.export, cur, 0o755); err != nil {
+			if errors.Is(err, syscall.EEXIST) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *MountFS) truncatePath(ctx context.Context, relPath string, size uint64, preferred *writeFileHandle) (*cachev1.MetaEntry, syscall.Errno) {

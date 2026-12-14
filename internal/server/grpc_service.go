@@ -199,6 +199,7 @@ func (s *GRPCService) PutFile(stream cachev1.CacheService_PutFileServer) error {
 		reader,
 	)
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(stream.Context(), hdr.GetSessionId())
 		return err
 	}
 
@@ -212,6 +213,7 @@ func (s *GRPCService) PutFile(stream cachev1.CacheService_PutFileServer) error {
 func (s *GRPCService) CreateFile(ctx context.Context, req *cachev1.CreateFileRequest) (*cachev1.MutationResponse, error) {
 	entry, ev, err := s.storage.CreateFile(ctx, req.GetSessionId(), req.GetMount(), req.GetPath(), req.GetMode(), req.GetExclusive())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -221,6 +223,7 @@ func (s *GRPCService) CreateFile(ctx context.Context, req *cachev1.CreateFileReq
 func (s *GRPCService) Unlink(ctx context.Context, req *cachev1.UnlinkRequest) (*cachev1.MutationResponse, error) {
 	ev, err := s.storage.Unlink(ctx, req.GetSessionId(), req.GetMount(), req.GetPath())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -230,6 +233,7 @@ func (s *GRPCService) Unlink(ctx context.Context, req *cachev1.UnlinkRequest) (*
 func (s *GRPCService) Mkdir(ctx context.Context, req *cachev1.MkdirRequest) (*cachev1.MutationResponse, error) {
 	entry, ev, err := s.storage.Mkdir(ctx, req.GetSessionId(), req.GetMount(), req.GetPath(), req.GetMode())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -239,6 +243,7 @@ func (s *GRPCService) Mkdir(ctx context.Context, req *cachev1.MkdirRequest) (*ca
 func (s *GRPCService) Rmdir(ctx context.Context, req *cachev1.RmdirRequest) (*cachev1.MutationResponse, error) {
 	ev, err := s.storage.Rmdir(ctx, req.GetSessionId(), req.GetMount(), req.GetPath())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -248,6 +253,7 @@ func (s *GRPCService) Rmdir(ctx context.Context, req *cachev1.RmdirRequest) (*ca
 func (s *GRPCService) Rename(ctx context.Context, req *cachev1.RenameRequest) (*cachev1.MutationResponse, error) {
 	entry, ev, err := s.storage.Rename(ctx, req.GetSessionId(), req.GetMount(), req.GetOldPath(), req.GetNewPath())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -257,6 +263,7 @@ func (s *GRPCService) Rename(ctx context.Context, req *cachev1.RenameRequest) (*
 func (s *GRPCService) Truncate(ctx context.Context, req *cachev1.TruncateRequest) (*cachev1.MutationResponse, error) {
 	entry, ev, err := s.storage.Truncate(ctx, req.GetSessionId(), req.GetMount(), req.GetPath(), req.GetSize())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -266,6 +273,7 @@ func (s *GRPCService) Truncate(ctx context.Context, req *cachev1.TruncateRequest
 func (s *GRPCService) SetAttr(ctx context.Context, req *cachev1.SetAttrRequest) (*cachev1.MutationResponse, error) {
 	entry, ev, err := s.storage.SetAttr(ctx, req.GetSessionId(), req.GetMount(), req.GetPath(), req.GetSetMode(), req.GetMode(), req.GetSetMtime(), req.GetMtimeNs())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)
@@ -275,6 +283,7 @@ func (s *GRPCService) SetAttr(ctx context.Context, req *cachev1.SetAttrRequest) 
 func (s *GRPCService) Symlink(ctx context.Context, req *cachev1.SymlinkRequest) (*cachev1.MutationResponse, error) {
 	entry, ev, err := s.storage.Symlink(ctx, req.GetSessionId(), req.GetMount(), req.GetPath(), req.GetTarget())
 	if err != nil {
+		s.leases.WaitForSessionCatchUp(ctx, req.GetSessionId())
 		return nil, err
 	}
 	s.leases.WaitForBarrier(ctx, req.GetSessionId(), ev)

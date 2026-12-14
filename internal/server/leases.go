@@ -86,10 +86,11 @@ type clientSession struct {
 	doneCh    chan struct{}
 	closeOnce sync.Once
 
-	mu            sync.Mutex
-	lastAckedSeq  uint64
-	lastHeartbeat time.Time
-	ackNotifyCh   chan struct{}
+	mu              sync.Mutex
+	lastAckedSeq    uint64
+	lastSentPeerSeq uint64
+	lastHeartbeat   time.Time
+	ackNotifyCh     chan struct{}
 }
 
 func newClientSession(id, clientID string, mounts []string, initialSeq uint64, sendBufCap int) *clientSession {
@@ -127,6 +128,21 @@ func (s *clientSession) touchHeartbeat() {
 	s.mu.Lock()
 	s.lastHeartbeat = time.Now()
 	s.mu.Unlock()
+}
+
+func (s *clientSession) recordSentPeerSeq(seq uint64) {
+	s.mu.Lock()
+	if seq > s.lastSentPeerSeq {
+		s.lastSentPeerSeq = seq
+	}
+	s.mu.Unlock()
+}
+
+func (s *clientSession) targetPeerSeq() uint64 {
+	s.mu.Lock()
+	t := s.lastSentPeerSeq
+	s.mu.Unlock()
+	return t
 }
 
 func (s *clientSession) recordAck(seq uint64) {
@@ -342,6 +358,7 @@ func (lm *LeaseManager) RecordEvent(ev *cachev1.InvalidationEvent) {
 		}
 		select {
 		case sess.sendCh <- msg:
+			sess.recordSentPeerSeq(ev.Seq)
 			targets = append(targets, sess)
 		default:
 			overflowed = append(overflowed, sess)
@@ -393,6 +410,32 @@ func (lm *LeaseManager) WaitForBarrier(_ context.Context, _ string, ev *cachev1.
 	if lm.metrics != nil {
 		lm.metrics.InvalidationBarrierSecs.Observe(time.Since(start).Seconds())
 	}
+}
+
+// WaitForSessionCatchUp waits briefly for sess to ACK any peer invalidation
+// events already enqueued on its Watch stream before returning a mutation error
+// (e.g. EEXIST or ENOENT) so the caller's MetaMirror reflects the peer's state.
+func (lm *LeaseManager) WaitForSessionCatchUp(ctx context.Context, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	lm.mu.Lock()
+	sess, ok := lm.sessions[sessionID]
+	lm.mu.Unlock()
+	if !ok {
+		return
+	}
+	targetSeq := sess.targetPeerSeq()
+	if targetSeq == 0 {
+		return
+	}
+	timeout := lm.cfg.InvalidationAckTimeout / 4
+	if timeout <= 0 || timeout > 50*time.Millisecond {
+		timeout = 50 * time.Millisecond
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_ = sess.waitAck(targetSeq, waitCtx.Done())
 }
 
 // Register validates a client Watch registration, handles incremental replay or

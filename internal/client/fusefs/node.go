@@ -2,6 +2,7 @@ package fusefs
 
 import (
 	"context"
+	"errors"
 	"path"
 	"strings"
 	"sync"
@@ -284,6 +285,11 @@ func (n *fuseNode) Create(ctx context.Context, name string, flags uint32, mode u
 	trunc := (flags & uint32(syscall.O_TRUNC)) != 0
 
 	entry, err := n.mount.client.CreateFile(ctx, n.mount.export, childRel, mode, excl)
+	if err != nil && errors.Is(err, syscall.ENOENT) && parentRel != "" {
+		if healErr := n.mount.ensureDirChain(ctx, parentRel); healErr == nil {
+			entry, err = n.mount.client.CreateFile(ctx, n.mount.export, childRel, mode, excl)
+		}
+	}
 	if err != nil {
 		return nil, nil, 0, client.ToErrno(err)
 	}
@@ -349,6 +355,11 @@ func (n *fuseNode) Mkdir(ctx context.Context, name string, mode uint32, out *fus
 
 	childRel := joinRel(parentRel, name)
 	entry, err := n.mount.client.Mkdir(ctx, n.mount.export, childRel, mode)
+	if err != nil && errors.Is(err, syscall.ENOENT) && parentRel != "" {
+		if healErr := n.mount.ensureDirChain(ctx, parentRel); healErr == nil {
+			entry, err = n.mount.client.Mkdir(ctx, n.mount.export, childRel, mode)
+		}
+	}
 	if err != nil {
 		return nil, client.ToErrno(err)
 	}

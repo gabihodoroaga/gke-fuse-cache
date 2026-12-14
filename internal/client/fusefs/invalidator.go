@@ -155,32 +155,21 @@ func (m *MountFS) invalidatePath(relPath string, isDelete bool) {
 	ch := par.GetChild(base)
 	if ch == nil {
 		if !isDelete {
-			if !m.isDirLocked(parPath) {
+			m.runDirNotify(parPath, func() {
 				_ = par.NotifyEntry(base)
-			} else {
-				go func(p *fs.Inode, name string) {
-					_ = p.NotifyEntry(name)
-				}(par, base)
-			}
+			})
 		}
 		return
 	}
 	if !ch.IsDir() {
 		_ = ch.NotifyContent(0, -1)
 	}
-	if !m.isDirLocked(parPath) {
+	m.runDirNotify(parPath, func() {
 		if isDelete {
 			_ = par.NotifyDelete(base, ch)
 		}
 		_ = par.NotifyEntry(base)
-	} else {
-		go func(p, c *fs.Inode, name string, del bool) {
-			if del {
-				_ = p.NotifyDelete(name, c)
-			}
-			_ = p.NotifyEntry(name)
-		}(par, ch, base, isDelete)
-	}
+	})
 }
 
 func (m *MountFS) applyKernelInvalidation(notice client.InvalidationNotice) {
@@ -222,13 +211,9 @@ func (m *MountFS) applyKernelInvalidation(notice client.InvalidationNotice) {
 			}
 			if par := m.findInode(parPath); par != nil {
 				if par.GetChild(base) != nil || p == ev.NewPath {
-					if !m.isDirLocked(parPath) {
+					m.runDirNotify(parPath, func() {
 						_ = par.NotifyEntry(base)
-					} else {
-						go func(parent *fs.Inode, name string) {
-							_ = parent.NotifyEntry(name)
-						}(par, base)
-					}
+					})
 				}
 			}
 		}

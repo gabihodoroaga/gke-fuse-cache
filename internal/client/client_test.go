@@ -746,7 +746,7 @@ func TestInterruptedIncrementalReplayPreservesLastSeq(t *testing.T) {
 	}
 }
 
-func TestMetaMirrorUpsertRejectsMissingParent(t *testing.T) {
+func TestMetaMirrorUpsertRepairsMissingAncestorsAndGuardsSeq(t *testing.T) {
 	m := NewMetaMirror([]string{"var-cache"})
 	m.ReplaceSnapshot([]string{"var-cache"}, []*cachev1.MetaEntry{
 		{Mount: "var-cache", Path: "", IsDir: true, Ino: 1, Mode: 0o755},
@@ -762,26 +762,54 @@ func TestMetaMirrorUpsertRejectsMissingParent(t *testing.T) {
 	if ok := m.Upsert(&cachev1.MetaEntry{Mount: "var-cache", Path: "top/file.txt/bad", IsDir: false, Ino: 4, Mode: 0o644}); ok {
 		t.Fatal("expected Upsert under non-dir parent to return false")
 	}
-	// Parent directory is missing completely.
-	if ok := m.Upsert(&cachev1.MetaEntry{Mount: "var-cache", Path: "missing/sub", IsDir: true, Ino: 5, Mode: 0o755}); ok {
-		t.Fatal("expected Upsert with missing parent to return false")
+
+	// Missing parent directory is synthesized in-place and reported in repairedAncestors.
+	applied, repaired := m.UpsertAtSeq(&cachev1.MetaEntry{
+		Mount: "var-cache", Path: "missing/sub", IsDir: true, Ino: 5, Mode: 0o755,
+	}, 10)
+	if !applied || len(repaired) != 1 || repaired[0] != "missing" {
+		t.Fatalf("UpsertAtSeq missing parent = (applied=%v, repaired=%v), want (true, [missing])", applied, repaired)
 	}
-	if _, exists := m.Get("var-cache", "missing/sub"); exists {
-		t.Fatal("expected missing/sub not to be inserted as an orphan")
+	anc, ok := m.Get("var-cache", "missing")
+	if !ok || !anc.IsDir {
+		t.Fatalf("expected synthesized parent missing dir, got %+v ok=%v", anc, ok)
 	}
-	if _, ok := m.ApplyEvent(&cachev1.InvalidationEvent{
-		Kind:  cachev1.InvalidationKind_INVALIDATION_KIND_CREATE,
-		Mount: "var-cache",
-		Path:  "missing/sub/a.txt",
-		Entry: &cachev1.MetaEntry{Mount: "var-cache", Path: "missing/sub/a.txt", Ino: 6, Mode: 0o644},
-	}); ok {
-		t.Fatal("expected ApplyEvent with missing parent to return false")
+	if !m.HasSynthesizedEntries() {
+		t.Fatal("expected HasSynthesizedEntries() == true")
 	}
-	if _, ok := m.Rename("var-cache", "missing/a", "top/a", &cachev1.MetaEntry{Mount: "var-cache", Path: "top/a", Ino: 7}); ok {
-		t.Fatal("expected Rename with missing oldPath to return false")
+
+	// Authoritative UpsertAtSeq replaces synthesized placeholder cleanly.
+	applied, repaired = m.UpsertAtSeq(&cachev1.MetaEntry{
+		Mount: "var-cache", Path: "missing", IsDir: true, Ino: 50, Mode: 0o755,
+	}, 9)
+	if !applied || len(repaired) != 0 {
+		t.Fatalf("authoritative parent upsert = (%v, %v)", applied, repaired)
 	}
-	if _, ok := m.Rename("var-cache", "top/file.txt", "missing/file.txt", &cachev1.MetaEntry{Mount: "var-cache", Path: "missing/file.txt", Ino: 3}); ok {
-		t.Fatal("expected Rename with missing dest parent to return false")
+	if m.HasSynthesizedEntries() {
+		t.Fatal("expected HasSynthesizedEntries() == false after authoritative parent upsert")
+	}
+
+	// Stale seq must not overwrite or remove newer entry.
+	if applied, _ := m.UpsertAtSeq(&cachev1.MetaEntry{
+		Mount: "var-cache", Path: "missing", IsDir: true, Ino: 99, Mode: 0o755,
+	}, 5); applied {
+		t.Fatal("expected stale UpsertAtSeq (seq=5 < 9) to be ignored")
+	}
+	if m.RemoveAtSeq("var-cache", "missing", 5) {
+		t.Fatal("expected stale RemoveAtSeq (seq=5 < 9) to be ignored")
+	}
+	if got, ok := m.Get("var-cache", "missing"); !ok || got.Ino != 50 {
+		t.Fatalf("expected missing to remain at ino=50, got %+v ok=%v", got, ok)
+	}
+
+	// RemoveAtSeq at newer seq succeeds and blocks stale out-of-order upsert.
+	if !m.RemoveAtSeq("var-cache", "missing", 12) {
+		t.Fatal("expected RemoveAtSeq (seq=12) to succeed")
+	}
+	if applied, _ := m.UpsertAtSeq(&cachev1.MetaEntry{
+		Mount: "var-cache", Path: "missing", IsDir: true, Ino: 99, Mode: 0o755,
+	}, 11); applied {
+		t.Fatal("expected stale UpsertAtSeq (seq=11 < removedSeq=12) to be ignored")
 	}
 }
 
@@ -794,7 +822,7 @@ func (r *resyncSpyInvalidator) InvalidateAll(_ context.Context, _ []string) {
 	r.invalidateAllCalls.Add(1)
 }
 
-func TestClientMissingParentOnUpsertTriggersFullResync(t *testing.T) {
+func TestClientMissingParentReconcilesWithoutFullResync(t *testing.T) {
 	ss := newSwappableServer(t, t.TempDir())
 	spy := &resyncSpyInvalidator{}
 	c1 := startTestClient(t, "c1", ss, nil, nil)
@@ -821,16 +849,21 @@ func TestClientMissingParentOnUpsertTriggersFullResync(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if spy.invalidateAllCalls.Load() >= 1 && c2.State() == StateConnected {
-			if _, err := c2.Lookup("var-cache", "missing_dir/sub/file.txt"); err == nil {
-				break
+		if !c2.Meta().HasSynthesizedEntries() {
+			if _, err := c2.Lookup("var-cache", "missing_dir/sibling.txt"); err == nil {
+				if _, err := c2.Lookup("var-cache", "missing_dir/sub/file.txt"); err == nil {
+					break
+				}
 			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	if spy.invalidateAllCalls.Load() < 1 {
-		t.Fatalf("expected full resync (InvalidateAll) to be triggered, got %d", spy.invalidateAllCalls.Load())
+	if spy.invalidateAllCalls.Load() != 0 {
+		t.Fatalf("expected 0 full resyncs (InvalidateAll), got %d", spy.invalidateAllCalls.Load())
+	}
+	if c2.State() != StateConnected {
+		t.Fatalf("expected c2 to remain StateConnected, got %s", c2.State())
 	}
 	entries, err := c2.Readdir("var-cache", "missing_dir")
 	if err != nil || len(entries) != 2 {
@@ -839,6 +872,103 @@ func TestClientMissingParentOnUpsertTriggersFullResync(t *testing.T) {
 	got, _, err := c2.ReadFile(ctx, "var-cache", "missing_dir/sub/file.txt")
 	if err != nil || string(got) != "recovered" {
 		t.Fatalf("c2 ReadFile(missing_dir/sub/file.txt) = %q, err=%v", got, err)
+	}
+}
+
+func TestSmartyConcurrentDeepMkdirCreateUnlinkRmdir(t *testing.T) {
+	ss := newSwappableServer(t, t.TempDir())
+	spies := [3]*resyncSpyInvalidator{{}, {}, {}}
+	clients := [3]*Client{
+		startTestClient(t, "pod-0", ss, nil, spies[0]),
+		startTestClient(t, "pod-1", ss, nil, spies[1]),
+		startTestClient(t, "pod-2", ss, nil, spies[2]),
+	}
+
+	var (
+		logBuf     syncBuffer
+		origLogger = slog.Default()
+	)
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+	logging.InitDefault(&logBuf, nil)
+
+	ctx := context.Background()
+	parts := []string{"smarty", "cache", "blocknewproducts_home", "20261214", "1", "1", "2", "1", "36", "d4", "f9", "31"}
+
+	var wg sync.WaitGroup
+	var unexpectedErrs atomic.Int32
+	for p := 0; p < len(clients); p++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cli := clients[idx]
+			for iter := 0; iter < 15; iter++ {
+				cur := ""
+				for _, seg := range parts {
+					if cur == "" {
+						cur = seg
+					} else {
+						cur = cur + "/" + seg
+					}
+					if _, err := cli.Mkdir(ctx, "var-cache", cur, 0o755); err != nil && !errors.Is(err, syscall.EEXIST) && !errors.Is(err, syscall.ENOENT) {
+						unexpectedErrs.Add(1)
+						t.Errorf("pod-%d Mkdir(%s): %v", idx, cur, err)
+					}
+				}
+				filePath := fmt.Sprintf("%s/item-%d-%d.php", cur, idx, iter)
+				payload := []byte(fmt.Sprintf("<?php return %d;", iter))
+				if _, err := cli.PutFile(ctx, "var-cache", filePath, payload, 0o644, false, 0, false); err != nil && !errors.Is(err, syscall.ENOENT) {
+					unexpectedErrs.Add(1)
+					t.Errorf("pod-%d PutFile(%s): %v", idx, filePath, err)
+				} else if err == nil {
+					if got, _, rerr := cli.ReadFile(ctx, "var-cache", filePath); rerr == nil && !bytes.Equal(got, payload) {
+						unexpectedErrs.Add(1)
+						t.Errorf("pod-%d ReadFile(%s) mismatch: got=%q want=%q", idx, filePath, got, payload)
+					}
+					_ = cli.Unlink(ctx, "var-cache", filePath)
+				}
+				// Attempt bottom-up rmdir pruning on leaf dirs like Smarty cache clear.
+				for d := len(parts); d >= 4; d-- {
+					dirPath := fmt.Sprintf("%s", parts[0])
+					for k := 1; k < d; k++ {
+						dirPath += "/" + parts[k]
+					}
+					_ = cli.Rmdir(ctx, "var-cache", dirPath)
+				}
+			}
+		}(p)
+	}
+	wg.Wait()
+
+	if unexpectedErrs.Load() != 0 {
+		t.Fatalf("unexpected errors during concurrent Smarty churn: %d", unexpectedErrs.Load())
+	}
+	for i, spy := range spies {
+		if spy.invalidateAllCalls.Load() != 0 {
+			t.Fatalf("pod-%d triggered %d full resyncs, want 0", i, spy.invalidateAllCalls.Load())
+		}
+		if clients[i].State() != StateConnected {
+			t.Fatalf("pod-%d state = %s, want StateConnected", i, clients[i].State())
+		}
+	}
+
+	logs := logBuf.String()
+	if bytes.Contains([]byte(logs), []byte("forcing full resync")) {
+		t.Fatalf("unexpected full resync warning in logs:\n%s", logs)
+	}
+	if bytes.Contains([]byte(logs), []byte("context canceled")) {
+		t.Fatalf("unexpected context canceled disconnect in logs:\n%s", logs)
+	}
+
+	// Verify a single slow unary RPC DeadlineExceeded does not cancel the Watch stream.
+	slowCtx, cancel := context.WithTimeout(ctx, time.Nanosecond)
+	defer cancel()
+	time.Sleep(time.Millisecond)
+	_, err := clients[0].Mkdir(slowCtx, "var-cache", "slow-test", 0o755)
+	if err == nil {
+		t.Fatal("expected DeadlineExceeded error on expired caller ctx")
+	}
+	if clients[0].State() != StateConnected {
+		t.Fatalf("expected client to remain StateConnected after unary timeout, got %s", clients[0].State())
 	}
 }
 

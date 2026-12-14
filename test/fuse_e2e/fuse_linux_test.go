@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -97,6 +98,7 @@ func (s *tcpServer) Stop() {
 type mountedClient struct {
 	cli    *client.Client
 	mgr    *fusefs.Manager
+	reg    *prometheus.Registry
 	imgDir string
 	vcDir  string
 }
@@ -158,7 +160,7 @@ func mountTestClient(t *testing.T, id, serverAddr string, mutateCfg func(*config
 		_ = cli.Close()
 	})
 
-	return &mountedClient{cli: cli, mgr: mgr, imgDir: imgDir, vcDir: vcDir}
+	return &mountedClient{cli: cli, mgr: mgr, reg: reg, imgDir: imgDir, vcDir: vcDir}
 }
 
 func TestFusePosixCompliance(t *testing.T) {
@@ -604,4 +606,163 @@ func TestFuseTruncationAndInPlaceOverwriteCoherency(t *testing.T) {
 		t.Fatalf("c2 XML after overwrite mismatch: len=%d err=%v", len(b), err)
 	}
 	assertDisk("sitemap.xml", bigNew)
+}
+
+func TestFuseSmartyConcurrentDeepDirectoryChurn(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.DefaultServerConfig()
+	cfg.DataDir = dataDir
+	cfg.Exports = []string{"img", "var-cache"}
+	cfg.FsyncWrites = true
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.InvalidationAckTimeout = 800 * time.Millisecond
+	cfg.LeaseTTL = 5 * time.Second
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ts := &tcpServer{cfg: &cfg, addr: "127.0.0.1:0"}
+	ts.Start(t)
+	t.Cleanup(ts.Stop)
+
+	mutateClient := func(c *config.ClientConfig) {
+		c.DirectIO = false
+		c.AttrTimeout = 60 * time.Second
+		c.EntryTimeout = 60 * time.Second
+		c.RPCTimeout = 2 * time.Second
+		c.HeartbeatInterval = 1 * time.Second
+		c.MaxDirtyBytes = 128 * config.MiB
+	}
+	peers := []*mountedClient{
+		mountTestClient(t, "smarty-pod-1", ts.addr, mutateClient),
+		mountTestClient(t, "smarty-pod-2", ts.addr, mutateClient),
+		mountTestClient(t, "smarty-pod-3", ts.addr, mutateClient),
+	}
+
+	// Phase A: Concurrent deep MkdirAll + atomic temp-write + rename on identical shared 12-level path.
+	sharedRel := filepath.Join("smarty", "cache", "blocknewproducts_home", "20261214", "1", "1", "2", "1", "36", "d4", "f9", "31")
+	var phaseAFail atomic.Int32
+	var wg sync.WaitGroup
+	for i := range peers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			mc := peers[idx]
+			dir := filepath.Join(mc.vcDir, sharedRel)
+			for iter := 0; iter < 15; iter++ {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					phaseAFail.Add(1)
+					t.Errorf("pod-%d phaseA MkdirAll(%s): %v", idx+1, dir, err)
+					return
+				}
+				tmp := filepath.Join(dir, fmt.Sprintf("wrt_%d_%d.php", idx+1, iter))
+				final := filepath.Join(dir, fmt.Sprintf("cache_%d_%d.php", idx+1, iter))
+				payload := []byte(fmt.Sprintf("<?php // pod=%d iter=%d\n", idx+1, iter))
+				if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+					phaseAFail.Add(1)
+					t.Errorf("pod-%d phaseA WriteFile(%s): %v", idx+1, tmp, err)
+					return
+				}
+				if err := os.Rename(tmp, final); err != nil {
+					phaseAFail.Add(1)
+					t.Errorf("pod-%d phaseA Rename(%s -> %s): %v", idx+1, tmp, final, err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	if phaseAFail.Load() != 0 {
+		t.Fatalf("Phase A had %d failures", phaseAFail.Load())
+	}
+
+	// Verify cross-pod visibility of files written by peers in Phase A.
+	for rIdx, reader := range peers {
+		for wIdx := range peers {
+			for iter := 0; iter < 15; iter++ {
+				p := filepath.Join(reader.vcDir, sharedRel, fmt.Sprintf("cache_%d_%d.php", wIdx+1, iter))
+				want := fmt.Sprintf("<?php // pod=%d iter=%d\n", wIdx+1, iter)
+				got, err := os.ReadFile(p)
+				if err != nil || string(got) != want {
+					t.Fatalf("Phase A cross-read pod-%d reading pod-%d iter=%d: got=%q err=%v", rIdx+1, wIdx+1, iter, got, err)
+				}
+			}
+		}
+	}
+
+	// Phase B: Concurrent deep Smarty MkdirAll + WriteFile + Remove + bottom-up Rmdir churn.
+	buckets := []string{"f9", "fa"}
+	leaves := []string{"31", "32"}
+	var phaseBFail atomic.Int32
+	for i := range peers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			mc := peers[idx]
+			base36 := filepath.Join(mc.vcDir, "smarty", "cache", "blocknewproducts_home", "20261214", "1", "1", "2", "1", "36")
+			for iter := 0; iter < 20; iter++ {
+				bucket := buckets[iter%len(buckets)]
+				leaf := leaves[(iter+idx)%len(leaves)]
+				dir := filepath.Join(base36, "d4", bucket, leaf)
+				file := filepath.Join(dir, fmt.Sprintf("churn_%d_%d.php", idx+1, iter))
+				payload := []byte(fmt.Sprintf("<?php // churn pod=%d iter=%d\n", idx+1, iter))
+
+				var wrote bool
+				for attempt := 0; attempt < 5; attempt++ {
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						if errors.Is(err, syscall.ENOENT) {
+							continue
+						}
+						phaseBFail.Add(1)
+						t.Errorf("pod-%d phaseB MkdirAll(%s): %v", idx+1, dir, err)
+						return
+					}
+					if err := os.WriteFile(file, payload, 0o644); err != nil {
+						if errors.Is(err, syscall.ENOENT) {
+							continue
+						}
+						phaseBFail.Add(1)
+						t.Errorf("pod-%d phaseB WriteFile(%s): %v", idx+1, file, err)
+						return
+					}
+					wrote = true
+					break
+				}
+				if !wrote {
+					phaseBFail.Add(1)
+					t.Errorf("pod-%d phaseB failed to write %s after retries", idx+1, file)
+					return
+				}
+
+				_ = os.Remove(file)
+				_ = os.Remove(dir)
+				_ = os.Remove(filepath.Join(base36, "d4", bucket))
+				_ = os.Remove(filepath.Join(base36, "d4"))
+			}
+		}(i)
+	}
+	wg.Wait()
+	if phaseBFail.Load() != 0 {
+		t.Fatalf("Phase B had %d failures", phaseBFail.Load())
+	}
+
+	for i, mc := range peers {
+		if mc.cli.State() != client.StateConnected {
+			t.Fatalf("pod-%d state = %s, want StateConnected", i+1, mc.cli.State())
+		}
+		mfs, err := mc.reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() == "fusecache_client_resyncs_total" {
+				for _, m := range mf.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "type" && lp.GetValue() == "full" && m.GetCounter().GetValue() > 0 {
+							t.Fatalf("pod-%d triggered %v full resyncs, want 0", i+1, m.GetCounter().GetValue())
+						}
+					}
+				}
+			}
+		}
+	}
 }

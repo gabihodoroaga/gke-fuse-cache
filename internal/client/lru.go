@@ -188,6 +188,21 @@ func (c *LRUCache) Delete(mount, relPath string) {
 	}
 }
 
+// DeleteOlderThan removes a cached entry only if its version is strictly less
+// than minVersion.
+func (c *LRUCache) DeleteOlderThan(mount, relPath string, minVersion uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.items[cacheKey{Mount: mount, Path: relPath}]; ok {
+		ent := elem.Value.(*lruEntry)
+		if ent.version < minVersion {
+			c.removeElementLocked(elem, false)
+			c.updateGaugesLocked()
+		}
+	}
+}
+
 // EvictPrefix removes dirPrefix and all entries under dirPrefix+"/" in mount.
 func (c *LRUCache) EvictPrefix(mount, dirPrefix string) {
 	c.mu.Lock()
